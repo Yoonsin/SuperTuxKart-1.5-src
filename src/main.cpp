@@ -627,6 +627,8 @@ void cmdLineHelp()
     "       --benchmark        Start Benchmark Mode, save results and exit. \n"
     "       --rtt-log          Save RTT (Round Trip Time) log data.\n"
     "       --rtt-log-dir=DIR  Set the RTT log output directory.\n"
+    "       --traffic-log      Sample traffic every 1 s; save CSV when each multiplayer race ends.\n"
+    "       --traffic-log-dir=DIR Set the traffic log output directory.\n"
     "       --discrepancy-log  Save gameplay discrepancy (spatial, collision, event) log data.\n"
     "       --discrepancy-log-dir=DIR Set the discrepancy log output directory.\n"
     "       --auto-drive       Enable AI auto-driving controller for local players.\n"
@@ -1322,6 +1324,14 @@ int handleCmdLine(bool has_server_config, bool has_parent_process)
         std::string rtt_log_directory;
 		if (CommandLine::has("--rtt-log-dir", &rtt_log_directory))
 			STKHost::setRTTLogDirectory(rtt_log_directory);
+    }
+
+    if (CommandLine::has("--traffic-log"))
+    {
+        STKHost::setTrafficLogEnabled(true);
+        std::string traffic_log_directory;
+        if (CommandLine::has("--traffic-log-dir", &traffic_log_directory))
+            STKHost::setTrafficLogDirectory(traffic_log_directory);
     }
 
     if (CommandLine::has("--discrepancy-log"))

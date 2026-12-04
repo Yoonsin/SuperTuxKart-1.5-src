@@ -78,6 +78,8 @@ private:
 
     static bool m_rtt_log_enabled;
     static std::string m_rtt_log_directory;
+    static bool m_traffic_log_enabled;
+    static std::string m_traffic_log_directory;
     static bool m_discrepancy_log_enabled;
     static std::string m_discrepancy_log_directory;
     static bool m_auto_drive_enabled;
@@ -150,9 +152,30 @@ private:
 
     std::atomic<uint32_t> m_client_ping;
 
-    std::atomic<uint32_t> m_upload_speed;
+    std::atomic<double> m_upload_speed;
 
-    std::atomic<uint32_t> m_download_speed;
+    std::atomic<double> m_download_speed;
+
+    struct TrafficRecord
+    {
+        uint64_t client_time_ms, interval_ms, upload_bytes, download_bytes;
+        int64_t server_time_offset_ms;
+        uint32_t ping_ms;
+        bool timer_synced, last;
+    };
+
+    // ENet counters and sampling state belong to the listening thread.
+    uint64_t m_speed_sample_ms, m_sent_bytes, m_received_bytes;
+    uint64_t m_traffic_sample_ms, m_traffic_sent_bytes, m_traffic_received_bytes;
+    bool m_traffic_collecting;
+    std::atomic_bool m_traffic_race_active;
+    std::mutex m_traffic_mutex;
+    std::vector<TrafficRecord> m_traffic_records;
+    // The main thread buffers a whole race before writing its CSV.
+    std::vector<TrafficRecord> m_traffic_pending_records;
+    bool m_traffic_failed;
+    void writeTrafficLog();
+    void updateNetworkStats();
 
     std::atomic<uint32_t> m_players_in_game;
 
@@ -188,6 +211,12 @@ public:
     static void setRTTLogDirectory(const std::string& directory)
         { m_rtt_log_directory = directory; }
     static bool isRTTLoggingEnabled() { return m_rtt_log_enabled; }
+
+    static void setTrafficLogEnabled(bool enabled)
+        { m_traffic_log_enabled = enabled; }
+    static void setTrafficLogDirectory(const std::string& directory)
+        { m_traffic_log_directory = directory; }
+    void updateTrafficLogging(bool race_active);
 
     static void setDiscrepancyLogEnabled(bool enabled)
         { m_discrepancy_log_enabled = enabled; }
@@ -392,10 +421,10 @@ public:
     std::pair<int, int> getAllPlayersTeamInfo() const;
     // ------------------------------------------------------------------------
     /* Return upload speed in bytes per second. */
-    unsigned getUploadSpeed() const           { return m_upload_speed.load(); }
+    double getUploadSpeed() const            { return m_upload_speed.load(); }
     // ------------------------------------------------------------------------
     /* Return download speed in bytes per second. */
-    unsigned getDownloadSpeed() const       { return m_download_speed.load(); }
+    double getDownloadSpeed() const         { return m_download_speed.load(); }
     // ------------------------------------------------------------------------
     void updatePlayers(unsigned* ingame = NULL,
                        unsigned* waiting = NULL,
