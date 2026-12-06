@@ -30,6 +30,7 @@
 #include "graphics/stk_particle.hpp"
 #include "items/projectile_manager.hpp"
 #include "race/race_manager.hpp"
+#include "utils/frame_load_test.hpp"   // [frame-load]
 #include "utils/vec3.hpp"
 
 
@@ -64,6 +65,13 @@ Explosion::Explosion(const Vec3& coord, const char* explosion_sound, const char 
     {
         m_emitter = new ParticleEmitter(particles, coord,  NULL);
         m_emitter->getNode()->setPreGenerating(false);
+        // [frame-load] --frame-load-cake-fx: dimmer (more see-through) cake explosion
+        const float cake_fx = FrameLoadLogger::cakeExplosionIntensity();
+        if (cake_fx < 1.0f && std::string(particle_file) == "explosion_cake.xml")
+        {
+            m_emitter->getNode()->setColorFrom(cake_fx, cake_fx, cake_fx);
+            m_emitter->getNode()->setColorTo(cake_fx, cake_fx, cake_fx);
+        }
     }
 #endif
 }   // Explosion

@@ -37,6 +37,7 @@
 #include "physics/irr_debug_drawer.hpp"
 #include "physics/physical_object.hpp"
 #include "physics/stk_dynamics_world.hpp"
+#include "utils/frame_load_test.hpp"   // [frame-load]
 #include "utils/latency_tests.hpp"   // [fall-test]
 #include "physics/triangle_mesh.hpp"
 #include "race/race_manager.hpp"
@@ -338,6 +339,11 @@ void Physics::update(int ticks)
         }
         // now the first object must be a projectile
         // =========================================
+        // [frame-load] the load cakes hit nothing (item projectiles do)
+        if (FrameLoadLogger::isActive() &&
+            FrameLoadLogger::ignoreProjectileHits(
+                p->getUserPointer(0)->getPointerFlyable()))
+            continue;
         if(p->getUserPointer(1)->is(UserPointer::UP_TRACK))
         {
             // Projectile hits track

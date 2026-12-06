@@ -296,6 +296,7 @@ extern "C" {
 #include "utils/string_utils.hpp"
 #include "utils/translation.hpp"
 #include "io/rich_presence.hpp"
+#include "utils/frame_load_test.hpp"   // [frame-load]
 #include "utils/latency_tests.hpp"   // [latency tests]
 
 #include <IrrlichtDevice.h>
@@ -639,6 +640,19 @@ void cmdLineHelp()
     "       --wall-test[=DIR]  Wall crash -> speed recovery time is saved as CSV in DIR.\n"
     "       --fall-test[=DIR]  First track exit -> respawn time is saved as CSV in DIR.\n"
     "       --banana-test[=DIR] Banana always gives a parachute, hit -> slowdown time is saved as CSV in DIR.\n"
+    "       --frame-load-log   Frame time: warmup 3 s, base 20 s, load phase, saves CSV, STK quits.\n"
+    "       --frame-load-log-dir=DIR  CSV folder (default: user config folder).\n"
+    "       --frame-load-items=N  Race: N cakes kept alive in front of the player kart (default 0: no load).\n"
+    "       --frame-load-sec=S  Length of the load phase in seconds (default 20).\n"
+    "       --frame-load-hidden  Race: the cakes behind the player kart, out of view.\n"
+    "       --frame-load-distance=D  Race: first cake row D m from the kart (default 8, hidden 25).\n"
+    "       --frame-load-arena=T  Battle: Free-For-All on arena T (e.g. stadium), all karts AI.\n"
+    "       --frame-load-per-kart-gap=G  Battle: G m between neighbour cakes behind a kart (default 1.5).\n"
+    "       --frame-load-per-kart-rows=A,B,..  Battle: A cakes in the first row behind a kart, B in the next, ...\n"
+    "       --frame-load-total-cakes=N  Battle: N cakes 2 m behind the karts, spread evenly (leftovers to random karts).\n"
+    "       --frame-load-cake-fx=I  Cake explosion brightness 0..1 (default 1; lower = more see-through).\n"
+    "       --frame-load-cake-scale=S  Load cakes S times their size, model and collision shape (default 1).\n"
+    "       --frame-load-center-boxes=N  Battle: only N bonus boxes, in the arena center (items are used).\n"
     "       --unlock-all       Permanently unlock all karts and tracks for testing.\n"
     "       --no-unlock-all    Disable unlock-all (i.e. base unlocking on player achievement).\n"
     "       --xmas=n           Toggle Xmas/Christmas mode. n=0 Use current date, n=1, Always enable,\n"
@@ -1351,26 +1365,8 @@ int handleCmdLine(bool has_server_config, bool has_parent_process)
     if (CommandLine::has("--auto-accel"))
         input_manager->setAutoAccelEnabled(true);
 
-    // [item-latency] [wall-test] [fall-test] [banana-test]
-    // --xxx-test or --xxx-test=DIR (DIR: folder for the result csv files)
-    {
-        std::string dir;
-        if (CommandLine::has("--item-test", &dir) ||
-            CommandLine::has("--item-test"))
-            ItemLatencyLogger::enable(dir);
-        dir.clear();
-        if (CommandLine::has("--wall-test", &dir) ||
-            CommandLine::has("--wall-test"))
-            WallCrashLogger::enable(dir);
-        dir.clear();
-        if (CommandLine::has("--fall-test", &dir) ||
-            CommandLine::has("--fall-test"))
-            FallTestLogger::enable(dir);
-        dir.clear();
-        if (CommandLine::has("--banana-test", &dir) ||
-            CommandLine::has("--banana-test"))
-            BananaTestLogger::enable(dir);
-    }
+    readLatencyTestFlags();   // [latency tests]
+    FrameLoadLogger::readCommandLine();   // [frame-load]
 
     if (CommandLine::has("--fixed-kart", &s))
         ServerConfig::m_fixed_kart = s;
@@ -1782,6 +1778,7 @@ int handleCmdLine(bool has_server_config, bool has_parent_process)
         UserConfigParams::m_no_start_screen = true;
         UserConfigParams::m_race_now = true;
     }   // --race-now
+    if (FrameLoadLogger::isActive()) FrameLoadLogger::setupArena();   // [frame-load]
 
     if(CommandLine::has( "--use-keyboard",&n)) {
         UserConfigParams::m_default_keyboard = n;

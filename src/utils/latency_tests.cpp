@@ -1,7 +1,3 @@
-//  SuperTuxKart - a fun racing game with go-kart
-//
-//  Local latency experiments, see latency_tests.hpp.
-
 #include "utils/latency_tests.hpp"
 
 #include "config/stk_config.hpp"
@@ -17,10 +13,11 @@
 #include "modes/world.hpp"
 #include "network/rewind_manager.hpp"
 #include "race/race_manager.hpp"
+#include "utils/command_line.hpp"
 #include "utils/file_utils.hpp"
 #include "utils/log.hpp"
 #include "utils/profiler.hpp"
-#include "utils/time.hpp"
+#include "utils/vec3.hpp"
 
 #include <cmath>
 #include <ctime>
@@ -29,31 +26,92 @@
 #include <sstream>
 #include <vector>
 
-bool        ItemLatencyLogger::m_enabled = false;
-bool        WallCrashLogger::m_enabled   = false;
-bool        FallTestLogger::m_enabled    = false;
-bool        BananaTestLogger::m_enabled  = false;
-std::string ItemLatencyLogger::m_log_dir, WallCrashLogger::m_log_dir,
-            FallTestLogger::m_log_dir,    BananaTestLogger::m_log_dir;
+// Not StkTime::getTimeSinceEpoch(): on Windows it only changes every ~7 min
+std::string testTimeStamp()
+{
+    const std::time_t now = std::time(NULL);
+    const std::tm* local = std::localtime(&now);
+    if (!local) return "unknown_time";
+    char stamp[32];
+    std::strftime(stamp, sizeof(stamp), "%Y%m%d_%H%M%S", local);
+    return stamp;
+}
+
+void writeCsvFile(const std::string& path, const char* header,
+                  const std::string& rows)
+{
+    std::ofstream out(FileUtils::getPortableWritingPath(path));
+    if (!out.is_open())
+    {
+        Log::error("LatencyTest", "Cannot open '%s'", path.c_str());
+        return;
+    }
+    out << header << "\n" << rows;
+    out.flush();
+    if (out.good())
+        Log::info("LatencyTest", "saved '%s'", path.c_str());
+    else
+        Log::error("LatencyTest", "Cannot write '%s'", path.c_str());
+}
+
+void writeTestCsv(const char* prefix, const std::string& dir,
+                  const char* header, const std::string& rows)
+{
+    if (rows.empty()) return;
+    const std::string name = std::string(prefix) + "_" +
+        RaceManager::get()->getTrackName() + "_" + testTimeStamp() + ".csv";
+    if (!dir.empty() && !file_manager->checkAndCreateDirectoryP(dir))
+        Log::error("LatencyTest", "Cannot create '%s'", dir.c_str());
+    writeCsvFile(dir.empty() ? file_manager->getUserConfigFile(name)
+                             : dir + "/" + name, header, rows);
+}
+
+template <class Test>
+static void enableIfRequested(const char* flag)
+{
+    std::string dir;
+    if (CommandLine::has(flag, &dir) || CommandLine::has(flag))
+        Test::enable(dir);
+}
+
+void readLatencyTestFlags()
+{
+    enableIfRequested<ItemLatencyLogger>("--item-test");
+    enableIfRequested<WallCrashLogger>("--wall-test");
+    enableIfRequested<FallTestLogger>("--fall-test");
+    enableIfRequested<BananaTestLogger>("--banana-test");
+}
 
 namespace
 {
-    /** Bullet caps the speed at max speed, but rarely bit-exact. */
+    // Bullet caps the speed at max speed, but rarely bit-exact
     const float MAX_SPEED_TOLERANCE = 0.995f;
 
-    int  tick()  { return World::getWorld()->getTicksSinceStart(); }
+    const float ITEM_TIMEOUT_SEC = 1.0f;
 
-    /** Tick shown by the next rendered frame. Called from onFrame(), i.e.
-     *  after all physics ticks of this frame: main_loop renders the state of
-     *  this tick at the start of the next frame. -1: no world.
-     *  local_ticks = this - start tick: the event span plus the ticks that
-     *  wait in the same frame batch before they are drawn. The batch size
-     *  depends on the frame rate, so local_ticks differs between platforms
-     *  while the physics (all other *_ticks) stay the same. */
-    int  frameTick() { return World::getWorld() ? tick() : -1; }
-    double ms()  { return getTimeMilliseconds(); }
+    const float WALL_MAX_NORMAL_UP   = 0.7f;   // steeper is floor, not wall
+    const float WALL_MIN_CRASH_SPEED = 1.0f;
+    const float WALL_MOVING_SPEED    = 0.2f;
+    const float WALL_TELEPORT_DIST   = 3.0f;   // moved more in a tick: rescued
+    const float WALL_TIMEOUT_SEC     = 20.0f;
+    // Reverse far enough to reach the target speed again before the wall
+    const float WALL_BACK_FACTOR = 1.3f, WALL_BACK_MARGIN = 2.0f,
+                WALL_BACK_DEFAULT = 30.0f;
 
-    /** Local player kart in an active, not rewinding race. */
+    const float FALL_TIMEOUT_SEC    = 10.0f;
+    const float FALL_DRIVE_DISTANCE = 10.0f;
+
+    const float BANANA_TIMEOUT_SEC    = 15.0f;
+    const float BANANA_REACT_DROP     = 0.001f;   // first visible slowdown
+    const float BANANA_DISTURBED_DROP = 1.0f;     // too fast in a tick: a crash
+    const float BANANA_SLOWED_RATIO   = 0.7f;     // parachute took effect
+
+    int  currentTick()  { return World::getWorld()->getTicksSinceStart(); }
+
+    // Tick shown by the next rendered frame
+    int  tickOfFrame() { return World::getWorld() ? currentTick() : -1; }
+    double nowMs()  { return getTimeMilliseconds(); }
+
     bool isPlayerInRace(AbstractKart* kart)
     {
         return kart->getController() &&
@@ -62,60 +120,51 @@ namespace
                World::getWorld()->isActiveRacePhase();
     }
 
-    /** Writes dir/<prefix>_<track>_<time>.csv (no dir: user config folder). */
-    void writeCsv(const char* prefix, const std::string& dir,
-                  const char* header, const std::string& rows)
-    {
-        if (rows.empty()) return;
-        StkTime::TimeType t = StkTime::getTimeSinceEpoch();
-        char ts[32];
-        std::strftime(ts, sizeof(ts), "%Y%m%d_%H%M%S", std::localtime(&t));
-        const std::string name = std::string(prefix) + "_" +
-            RaceManager::get()->getTrackName() + "_" + ts + ".csv";
-        if (!dir.empty()) file_manager->checkAndCreateDirectoryP(dir);
-        const std::string path = dir.empty()
-            ? file_manager->getUserConfigFile(name) : dir + "/" + name;
-        std::ofstream out(FileUtils::getPortableWritingPath(path));
-        if (!out.is_open())
-        {
-            Log::error("LatencyTest", "Cannot open '%s'", path.c_str());
-            return;
-        }
-        out << header << "\n" << rows;
-    }
-
-    /** Clears the rows of a race, 3 decimals for floating point values. */
     void clearRows(std::ostringstream& rows)
     {
         rows.str("");
         rows << std::fixed << std::setprecision(3);
     }
-}   // namespace
 
-// ============================================================================
-// --item-test: fire input (T1) -> bowling ball launch (T2), and the
-// processing time of Powerup::use().
-std::vector<ItemLatencyLogger::Event> ItemLatencyLogger::m_events;
-ItemLatencyLogger::Event              ItemLatencyLogger::m_cur;
-AbstractKart*                         ItemLatencyLogger::m_kart      = NULL;
-int                                   ItemLatencyLogger::m_wait      = 0;
-double                                ItemLatencyLogger::m_use_start = -1.0;
-bool                                  ItemLatencyLogger::m_race      = false;
+    // True once when the race starts or ends; remembers the new state.
+    bool raceStateChanged(bool& known_state, bool race_active)
+    {
+        if (race_active == known_state) return false;
+        known_state = race_active;
+        return true;
+    }
+}
 
-/** Local player (fires by hand) or AI kart (fires in skidding_ai.cpp). */
+struct ItemLatencyLogger::Data
+{
+    struct Event
+    {
+        int id = 0, input_tick = -1, launch_tick = -1, shown_tick = -1;
+        double use_duration_us = -1.0;
+        std::string status;
+    };
+    std::vector<Event> m_events;
+    Event              m_current_event;
+    AbstractKart*      m_kart      = NULL;
+    int                m_wait_ticks      = 0;
+    double             m_use_start_ms = -1.0;
+    bool               m_race_active      = false;
+};
+ItemLatencyLogger::Data ItemLatencyLogger::m_data;
+
 bool ItemLatencyLogger::isTarget(const AbstractKart* kart)
 {
     const Controller* c = kart ? kart->getController() : NULL;
     return c && (c->isLocalPlayerController() || !c->isPlayerController());
 }
 
-void ItemLatencyLogger::closeEvent(const char* status, bool keep)
+void ItemLatencyLogger::closeEvent(const char* status, bool keep_current)
 {
-    m_cur.status = status;
-    m_events.push_back(m_cur);
-    if (!keep) m_cur = Event();
-    m_kart = NULL;
-    m_wait = 0;
+    m_data.m_current_event.status = status;
+    m_data.m_events.push_back(m_data.m_current_event);
+    if (!keep_current) m_data.m_current_event = Data::Event();
+    m_data.m_kart = NULL;
+    m_data.m_wait_ticks = 0;
 }
 
 bool ItemLatencyLogger::shouldForceBowling(const AbstractKart* kart)
@@ -125,38 +174,37 @@ bool ItemLatencyLogger::shouldForceBowling(const AbstractKart* kart)
 
 void ItemLatencyLogger::onFireInput(AbstractKart* kart)
 {
-    if (m_kart || !isTarget(kart) ||
+    if (m_data.m_kart || !isTarget(kart) ||
         kart->getPowerup()->getType() != PowerupManager::POWERUP_BOWLING)
         return;
-    m_cur            = Event();
-    m_cur.id         = (int)m_events.size() + 1;
-    m_cur.input_tick = tick();
-    m_kart           = kart;
-    m_wait           = 0;
+    m_data.m_current_event            = Data::Event();
+    m_data.m_current_event.id         = (int)m_data.m_events.size() + 1;
+    m_data.m_current_event.input_tick = currentTick();
+    m_data.m_kart           = kart;
 }
 
 void ItemLatencyLogger::onProjectileCreated(AbstractKart* kart,
                                             PowerupManager::PowerupType type)
 {
-    if (!m_kart || kart != m_kart || type != PowerupManager::POWERUP_BOWLING)
+    if (!m_data.m_kart || kart != m_data.m_kart || type != PowerupManager::POWERUP_BOWLING)
         return;
-    m_cur.launch_tick = tick();
-    closeEvent("ok", /*keep for onUseEnd*/true);
+    m_data.m_current_event.launch_tick = currentTick();
+    closeEvent("ok", true);
 }
 
 void ItemLatencyLogger::onUseStart(const AbstractKart* kart,
                                    PowerupManager::PowerupType type)
 {
-    m_use_start = type == PowerupManager::POWERUP_BOWLING &&
-                  isTarget(kart) ? ms() : -1.0;
+    m_data.m_use_start_ms = type == PowerupManager::POWERUP_BOWLING &&
+                  isTarget(kart) ? nowMs() : -1.0;
 }
 
 void ItemLatencyLogger::onUseEnd()
 {
-    if (m_use_start >= 0.0 && !m_events.empty() &&
-        m_events.back().id == m_cur.id && m_events.back().use_us < 0.0)
-        m_events.back().use_us = (ms() - m_use_start) * 1000.0;
-    m_use_start = -1.0;
+    if (m_data.m_use_start_ms >= 0.0 && !m_data.m_events.empty() &&
+        m_data.m_events.back().id == m_data.m_current_event.id && m_data.m_events.back().use_duration_us < 0.0)
+        m_data.m_events.back().use_duration_us = (nowMs() - m_data.m_use_start_ms) * 1000.0;
+    m_data.m_use_start_ms = -1.0;
 }
 
 void ItemLatencyLogger::onTick(bool race_active)
@@ -164,451 +212,417 @@ void ItemLatencyLogger::onTick(bool race_active)
     if (!m_enabled) return;
     if (!race_active)
     {
-        if (m_kart) closeEvent("race_end");
-        m_cur = Event();
+        if (m_data.m_kart) closeEvent("race_end");
+        m_data.m_current_event = Data::Event();
     }
-    else if (m_kart && ++m_wait > stk_config->time2Ticks(1.0f))
+    else if (m_data.m_kart && ++m_data.m_wait_ticks > stk_config->time2Ticks(ITEM_TIMEOUT_SEC))
         closeEvent("timeout");
 }
 
 void ItemLatencyLogger::onFrame(bool race_active)
 {
     if (!m_enabled) return;
-    for (Event& e : m_events)
-        if (e.launch_tick >= 0 && e.shown_tick < 0) e.shown_tick = frameTick();
-    if (race_active == m_race) return;
-    m_race = race_active;
+    for (Data::Event& event : m_data.m_events)
+        if (event.launch_tick >= 0 && event.shown_tick < 0)
+            event.shown_tick = tickOfFrame();
+    if (!raceStateChanged(m_data.m_race_active, race_active)) return;
     std::ostringstream rows;
     clearRows(rows);
-    for (const Event& e : m_events)
+    for (const Data::Event& event : m_data.m_events)
     {
-        const bool ok = e.launch_tick >= 0;
-        const int delta_ticks = ok ? e.launch_tick - e.input_tick : -1;
-        rows << e.id << "," << e.status << "," << delta_ticks << ","
-             << (ok && e.shown_tick >= 0 ? e.shown_tick - e.input_tick : -1)
-             << "," << e.use_us << "\n";
+        const bool launched = event.launch_tick >= 0;
+        rows << event.id << "," << event.status << ","
+             << (launched ? event.launch_tick - event.input_tick : -1) << ","
+             << (launched && event.shown_tick >= 0
+                 ? event.shown_tick - event.input_tick : -1)
+             << "," << event.use_duration_us << "\n";
     }
     if (!race_active)
-        writeCsv("item_latency", m_log_dir,
+        writeTestCsv("item_latency", m_log_dir,
                  "event_id,status,delta_ticks,local_ticks,use_duration_us",
                  rows.str());
-    m_events.clear();
+    m_data.m_events.clear();
 }
 
-// ============================================================================
-// --wall-test: the distance from standstill to the target speed (80% of max
-// speed) is measured at race start. After a wall crash the kart reverses that
-// distance * 1.3 + 2 m, then accelerates again: crash -> back at the target
-// speed. After every event the kart is reset to its start position.
-WallCrashLogger::State     WallCrashLogger::m_state = S_LEARN;
-AbstractKart*              WallCrashLogger::m_kart  = NULL;
-std::ostringstream         WallCrashLogger::m_rows;
-int                        WallCrashLogger::m_count = 0;
-bool                       WallCrashLogger::m_race = false, WallCrashLogger::m_reset = false,
-                           WallCrashLogger::m_start_set = false;
-float                      WallCrashLogger::m_accel_dist = -1.0f;
-Vec3                       WallCrashLogger::m_start_xyz, WallCrashLogger::m_crash_xyz,
-                           WallCrashLogger::m_last_xyz;
-int                        WallCrashLogger::m_crash_tick = -1, WallCrashLogger::m_release_tick = -1;
-float                      WallCrashLogger::m_max_speed = 0.0f, WallCrashLogger::m_back_dist = 0.0f;
-bool                       WallCrashLogger::m_fast = false;
-std::string                WallCrashLogger::m_pending;
-int                        WallCrashLogger::m_pending_start = -1;
-double                     WallCrashLogger::m_pending_crash_us = -1.0;
-double                     WallCrashLogger::m_crash_start_ms = -1.0;
-double                     WallCrashLogger::m_crash_us = -1.0;
-
-void WallCrashLogger::brake(bool on)
+struct WallCrashLogger::Data
 {
-    m_kart->getController()->action(PA_BRAKE, on ? Input::MAX_VALUE : 0);
+    State              m_state = S_LEARN;
+    AbstractKart*      m_kart  = NULL;
+    std::ostringstream m_rows;
+    int                m_event_count = 0, m_crash_tick = -1, m_release_tick = -1;
+    bool               m_race_active = false, m_reset_pending = false, m_accel_started = false, m_was_fast = false;
+    float              m_accel_distance = -1.0f, m_max_speed = 0.0f, m_back_distance = 0.0f;
+    Vec3               m_accel_start_xyz, m_crash_xyz, m_last_xyz;
+    std::string        m_pending_row;
+    double             m_crash_start_ms = -1.0, m_crash_us = -1.0;
+};
+WallCrashLogger::Data WallCrashLogger::m_data;
+
+void WallCrashLogger::setBrake(bool on)
+{
+    m_data.m_kart->getController()->action(PA_BRAKE, on ? Input::MAX_VALUE : 0);
 }
 
 bool WallCrashLogger::isMeasuring()
 {
-    return m_state == S_CRASHED || m_state == S_BACKING ||
-           m_state == S_RECOVERING;
+    return m_data.m_state == S_CRASHED || m_data.m_state == S_BACKING ||
+           m_data.m_state == S_RECOVERING;
 }
 
-/** recover_tick < 0: the kart did not get back to the target speed. */
+// A finished recovery waits in m_pending_row for the next frame, which adds local_ticks.
 void WallCrashLogger::closeEvent(const char* status, int recover_tick)
 {
-    if (m_state == S_BACKING) brake(false);
+    if (m_data.m_state == S_BACKING) setBrake(false);
     const bool ok = recover_tick >= 0;
-    const int recovery_ticks = ok ? recover_tick - m_release_tick : -1;
     std::ostringstream row;
-    clearRows(row);
-    row << ++m_count << "," << status << "," << recovery_ticks;
-    // local_ticks (release -> shown at target speed) and crash_us (this
-    // event's Kart::crashed() time) are added after, in onFrame
+    row << ++m_data.m_event_count << "," << status << ","
+        << (ok ? recover_tick - m_data.m_release_tick : -1);
     if (ok)
-    {
-        m_pending          = row.str();
-        m_pending_start    = m_release_tick;
-        m_pending_crash_us = m_crash_us;
-    }
+        m_data.m_pending_row = row.str();
     else
-        m_rows << row.str() << ",-1," << m_crash_us << "\n";
-    m_state = S_IDLE;
-    m_reset = std::string(status) != "race_end";
+        m_data.m_rows << row.str() << ",-1," << m_data.m_crash_us << "\n";
+    m_data.m_state = S_IDLE;
+    m_data.m_reset_pending = std::string(status) != "race_end";
 }
 
 void WallCrashLogger::onCrash(AbstractKart* kart, const Vec3& normal,
                               float speed_before)
 {
-    // T1 of crash_us, consumed by onCrashEnd(); -1 unless accepted below
-    m_crash_start_ms = -1.0;
-    // Only a new crash into a wall (not floor / ceiling) while driving
-    const btVector3 up = kart->getTrans().getBasis().getColumn(1);
-    if (!m_race || isMeasuring() || m_reset || !isPlayerInRace(kart) ||
-        std::fabs(normal.dot(up)) > 0.7f || speed_before < 1.0f)
+    m_data.m_crash_start_ms = -1.0;
+    const btVector3 kart_up = kart->getTrans().getBasis().getColumn(1);
+    if (!m_data.m_race_active || isMeasuring() || m_data.m_reset_pending || !isPlayerInRace(kart) ||
+        std::fabs(normal.dot(kart_up)) > WALL_MAX_NORMAL_UP ||
+        speed_before < WALL_MIN_CRASH_SPEED)
         return;
-    m_max_speed      = kart->getCurrentMaxSpeed();
-    m_crash_tick     = tick();
-    m_crash_start_ms = ms();
-    m_release_tick   = -1;
-    m_fast           = speed_before >= m_max_speed * TARGET_FRACTION;
-    m_back_dist      = m_accel_dist > 0.0f
-                     ? m_accel_dist * BACK_FACTOR + BACK_MARGIN
-                     : DEFAULT_BACK_DIST;
-    m_kart           = kart;
-    m_crash_xyz      = m_last_xyz = kart->getXYZ();
-    m_state          = S_CRASHED;
+    m_data.m_max_speed      = kart->getCurrentMaxSpeed();
+    m_data.m_crash_tick     = currentTick();
+    m_data.m_crash_start_ms = nowMs();
+    m_data.m_release_tick   = -1;
+    m_data.m_was_fast           = speed_before >= m_data.m_max_speed * TARGET_FRACTION;
+    m_data.m_back_distance      = m_data.m_accel_distance > 0.0f
+                     ? m_data.m_accel_distance * WALL_BACK_FACTOR + WALL_BACK_MARGIN
+                     : WALL_BACK_DEFAULT;
+    m_data.m_kart           = kart;
+    m_data.m_crash_xyz      = m_data.m_last_xyz = kart->getXYZ();
+    m_data.m_state          = S_CRASHED;
 }
 
 void WallCrashLogger::onCrashEnd()
 {
-    if (m_crash_start_ms >= 0.0)
-        m_crash_us = (ms() - m_crash_start_ms) * 1000.0;
-    m_crash_start_ms = -1.0;
+    if (m_data.m_crash_start_ms >= 0.0)
+        m_data.m_crash_us = (nowMs() - m_data.m_crash_start_ms) * 1000.0;
+    m_data.m_crash_start_ms = -1.0;
 }
 
+// Each tick. S_LEARN measures the distance to reach the target speed once; every
+// crash then goes S_CRASHED -> S_BACKING (reverse) -> S_RECOVERING (speed up).
 void WallCrashLogger::onSpeedUpdate(AbstractKart* kart, float speed)
 {
-    if (!m_race || !isPlayerInRace(kart)) return;
-    m_kart = kart;
-    if (m_reset) return;
+    if (!m_data.m_race_active || !isPlayerInRace(kart)) return;
+    m_data.m_kart = kart;
+    if (m_data.m_reset_pending) return;
 
-    // --auto-accel presses only once per race and the kart reset releases
-    // all keys, so accelerate here (except while reversing)
-    if (m_state != S_CRASHED && m_state != S_BACKING)
+    // --auto-accel presses once per race and a kart reset releases all keys
+    if (m_data.m_state != S_CRASHED && m_data.m_state != S_BACKING)
         kart->getController()->action(PA_ACCEL, Input::MAX_VALUE);
 
-    if (m_state == S_LEARN)
+    if (m_data.m_state == S_LEARN)
     {
-        if (!m_start_set && speed > 0.2f)
+        if (!m_data.m_accel_started && speed > WALL_MOVING_SPEED)
         {
-            m_start_xyz = kart->getXYZ();
-            m_start_set = true;
+            m_data.m_accel_start_xyz = kart->getXYZ();
+            m_data.m_accel_started = true;
         }
-        if (m_start_set &&
+        if (m_data.m_accel_started &&
             speed >= kart->getCurrentMaxSpeed() * TARGET_FRACTION)
         {
-            m_accel_dist = (kart->getXYZ() - m_start_xyz).length();
-            m_state = S_IDLE;
-            m_reset = true;
+            m_data.m_accel_distance = (kart->getXYZ() - m_data.m_accel_start_xyz).length();
+            m_data.m_state = S_IDLE;
+            m_data.m_reset_pending = true;
         }
         return;
     }
-    if (m_state == S_IDLE) return;
+    if (m_data.m_state == S_IDLE) return;
 
-    // A rescue teleports the kart, more than 3 m in one tick
-    if ((kart->getXYZ() - m_last_xyz).length() > 3.0f)
+    // A rescue teleports the kart
+    if ((kart->getXYZ() - m_data.m_last_xyz).length() > WALL_TELEPORT_DIST)
         return closeEvent("reset");
-    m_last_xyz = kart->getXYZ();
+    m_data.m_last_xyz = kart->getXYZ();
 
-    if (m_state == S_CRASHED)
+    if (m_data.m_state == S_CRASHED)
     {
-        brake(true);
-        m_state = S_BACKING;
+        setBrake(true);
+        m_data.m_state = S_BACKING;
     }
-    else if (m_state == S_BACKING)
+    else if (m_data.m_state == S_BACKING)
     {
         const bool far_enough =
-            (kart->getXYZ() - m_crash_xyz).length() >= m_back_dist;
-        // Pressed again every tick, a key repeat of accel would cancel it
-        brake(!far_enough);
+            (kart->getXYZ() - m_data.m_crash_xyz).length() >= m_data.m_back_distance;
+        // Pressed every tick, a key repeat of accel would cancel it
+        setBrake(!far_enough);
         if (far_enough)
         {
-            m_release_tick = tick();
-            m_state        = S_RECOVERING;
+            m_data.m_release_tick = currentTick();
+            m_data.m_state        = S_RECOVERING;
         }
     }
-    else if (speed >= m_max_speed * TARGET_FRACTION)
-        return closeEvent(m_fast ? "ok" : "slow", tick());
-    if (tick() - m_crash_tick > stk_config->time2Ticks(TIMEOUT_SECONDS))
+    else if (speed >= m_data.m_max_speed * TARGET_FRACTION)
+        return closeEvent(m_data.m_was_fast ? "ok" : "slow", currentTick());
+    if (currentTick() - m_data.m_crash_tick > stk_config->time2Ticks(WALL_TIMEOUT_SEC))
         closeEvent("timeout");
 }
 
-/** Done before the race update of this tick, not inside Kart::update(). */
 void WallCrashLogger::onTick(bool race_active)
 {
-    if (!m_enabled || !race_active || !m_reset || !m_kart ||
+    if (!m_enabled || !race_active || !m_data.m_reset_pending || !m_data.m_kart ||
         !World::getWorld()->isActiveRacePhase())
         return;
-    m_kart->reset();
-    m_kart->getController()->action(PA_ACCEL, Input::MAX_VALUE);
-    m_reset = false;
+    m_data.m_kart->reset();
+    m_data.m_kart->getController()->action(PA_ACCEL, Input::MAX_VALUE);
+    m_data.m_reset_pending = false;
 }
 
 void WallCrashLogger::onFrame(bool race_active)
 {
     if (!m_enabled) return;
-    if (!m_pending.empty())
+    if (!m_data.m_pending_row.empty())
     {
-        const int shown = frameTick();
-        m_rows << m_pending << ","
-               << (shown >= 0 ? shown - m_pending_start : -1) << ","
-               << m_pending_crash_us << "\n";
-        m_pending.clear();
+        const int shown = tickOfFrame();
+        m_data.m_rows << m_data.m_pending_row << ","
+               << (shown >= 0 ? shown - m_data.m_release_tick : -1) << ","
+               << m_data.m_crash_us << "\n";
+        m_data.m_pending_row.clear();
     }
-    if (race_active == m_race) return;
-    m_race = race_active;
+    if (!raceStateChanged(m_data.m_race_active, race_active)) return;
     if (!race_active)
     {
         if (isMeasuring()) closeEvent("race_end");
-        writeCsv("wall_recovery", m_log_dir,
+        writeTestCsv("wall_recovery", m_log_dir,
                  "event_id,status,recovery_ticks,local_ticks,crash_us",
-                 m_rows.str());
+                 m_data.m_rows.str());
     }
-    clearRows(m_rows);
-    m_count      = 0;
-    m_state      = S_LEARN;
-    m_kart       = NULL;
-    m_start_set  = m_reset = false;
-    m_accel_dist = -1.0f;
-    m_crash_start_ms = m_crash_us = m_pending_crash_us = -1.0;
+    clearRows(m_data.m_rows);
+    m_data.m_event_count      = 0;
+    m_data.m_state      = S_LEARN;
+    m_data.m_kart       = NULL;
+    m_data.m_accel_started  = m_data.m_reset_pending = false;
+    m_data.m_accel_distance = -1.0f;
+    m_data.m_crash_start_ms = m_data.m_crash_us = -1.0;
 }
 
-// ============================================================================
-// --fall-test: the first rescue of a race, track exit -> rescue animation
-// over. The kart then drives on 10 m, the result is saved and the game quits.
-FallTestLogger::State FallTestLogger::m_state = S_DRIVING;
-bool                  FallTestLogger::m_race  = false;
-Vec3                  FallTestLogger::m_respawn_xyz;
-int                   FallTestLogger::m_start_tick = -1, FallTestLogger::m_respawn_ticks = -1,
-                      FallTestLogger::m_shown_tick = -1;
-double                FallTestLogger::m_rescue_start_ms = -1.0, FallTestLogger::m_rescue_us = -1.0;
+struct FallTestLogger::Data
+{
+    State  m_state = S_DRIVING;
+    bool   m_race_active  = false;
+    Vec3   m_respawn_xyz;
+    int    m_start_tick = -1, m_respawn_ticks = -1, m_shown_tick = -1;
+    double m_rescue_start_ms = -1.0, m_rescue_us = -1.0;
+};
+FallTestLogger::Data FallTestLogger::m_data;
 
-void FallTestLogger::save(const std::string& dir, const char* status, bool quit)
+void FallTestLogger::saveResult(const char* status, bool quit)
 {
     std::ostringstream row;
     clearRows(row);
-    row << status << "," << m_respawn_ticks << ","
-        << (m_shown_tick >= 0 ? m_shown_tick - m_start_tick : -1) << ","
-        << m_rescue_us << "\n";
-    writeCsv("fall_respawn", dir, "status,respawn_ticks,local_ticks,rescue_us",
+    row << status << "," << m_data.m_respawn_ticks << ","
+        << (m_data.m_shown_tick >= 0 ? m_data.m_shown_tick - m_data.m_start_tick : -1) << ","
+        << m_data.m_rescue_us << "\n";
+    writeTestCsv("fall_respawn", m_log_dir, "status,respawn_ticks,local_ticks,rescue_us",
              row.str());
-    m_state = S_DONE;
+    m_data.m_state = S_DONE;
     if (quit) main_loop->requestAbort();
 }
 
-// T1, called directly from the RescueAnimation::create() call sites
-// (kart.cpp, physics.cpp, player_controller.cpp) instead of being inferred
-// a tick later by polling getKartAnimation() in onKartUpdate.
 void FallTestLogger::onRescueStart(AbstractKart* kart)
 {
-    if (!m_race || m_state != S_DRIVING || !isPlayerInRace(kart)) return;
-    m_start_tick = tick();
-    m_state      = S_RESCUING;
+    if (!m_data.m_race_active || m_data.m_state != S_DRIVING || !isPlayerInRace(kart)) return;
+    m_data.m_start_tick = currentTick();
+    m_data.m_state      = S_RESCUING;
 }
 
-// T1/T2 of rescue_us, around the RescueAnimation(kart, bool) constructor
-// body. Only the target kart's first (measured) rescue of the race counts;
-// other RescueAnimation constructions (AI karts, a later rescue) leave
-// m_rescue_us untouched since m_rescue_start_ms stays < 0 for them.
 void FallTestLogger::onRescueBegin(AbstractKart* kart)
 {
-    m_rescue_start_ms = (m_race && m_state == S_DRIVING && isPlayerInRace(kart))
-                       ? ms() : -1.0;
+    m_data.m_rescue_start_ms = (m_data.m_race_active && m_data.m_state == S_DRIVING && isPlayerInRace(kart))
+                       ? nowMs() : -1.0;
 }
 
 void FallTestLogger::onRescueEnd()
 {
-    if (m_rescue_start_ms >= 0.0)
-        m_rescue_us = (ms() - m_rescue_start_ms) * 1000.0;
-    m_rescue_start_ms = -1.0;
+    if (m_data.m_rescue_start_ms >= 0.0)
+        m_data.m_rescue_us = (nowMs() - m_data.m_rescue_start_ms) * 1000.0;
+    m_data.m_rescue_start_ms = -1.0;
 }
 
+// Each tick: rescue over -> respawn_ticks known -> drive on to prove control is back.
 void FallTestLogger::onKartUpdate(AbstractKart* kart, float speed)
 {
-    if (!m_race || m_state == S_DONE || !isPlayerInRace(kart)) return;
+    if (!m_data.m_race_active || m_data.m_state == S_DONE || !isPlayerInRace(kart)) return;
 
     const bool rescuing =
         dynamic_cast<RescueAnimation*>(kart->getKartAnimation()) != NULL;
     if (!rescuing)
         kart->getController()->action(PA_ACCEL, Input::MAX_VALUE);
 
-    if (m_state == S_DRIVING && !rescuing) return;
+    if (m_data.m_state == S_DRIVING) return;
 
-    if (m_state == S_DRIVING && rescuing)
+    if (m_data.m_state == S_RESCUING && !rescuing)
     {
-        m_start_tick = tick();
-        m_state      = S_RESCUING;
+        m_data.m_respawn_ticks = currentTick() - m_data.m_start_tick;
+        m_data.m_respawn_xyz   = kart->getXYZ();
+        m_data.m_state         = S_DRIVING_ON;
     }
-    else if (m_state == S_RESCUING && !rescuing)
+    else if (m_data.m_state == S_RESCUING)
     {
-        m_respawn_ticks = tick() - m_start_tick;
-        m_respawn_xyz   = kart->getXYZ();
-        m_state         = S_DRIVING_ON;
+        if (currentTick() - m_data.m_start_tick > stk_config->time2Ticks(FALL_TIMEOUT_SEC))
+            saveResult("timeout", true);
     }
-    else if (m_state == S_RESCUING)
-    {
-        if (tick() - m_start_tick > stk_config->time2Ticks(TIMEOUT_SECONDS))
-            save(m_log_dir, "timeout", true);
-    }
-    else if ((kart->getXYZ() - m_respawn_xyz).length() >= DRIVE_DISTANCE)
-        save(m_log_dir, "ok", true);
-    else if (tick() - (m_start_tick + m_respawn_ticks) >
-             stk_config->time2Ticks(DRIVE_TIMEOUT_SECONDS))
-        save(m_log_dir, "no_drive", true);
+    else if ((kart->getXYZ() - m_data.m_respawn_xyz).length() >= FALL_DRIVE_DISTANCE)
+        saveResult("ok", true);
+    else if (currentTick() - (m_data.m_start_tick + m_data.m_respawn_ticks) >
+             stk_config->time2Ticks(FALL_TIMEOUT_SEC))
+        saveResult("no_drive", true);
 }
 
 void FallTestLogger::onFrame(bool race_active)
 {
     if (!m_enabled) return;
-    // Respawn over: the next rendered frame shows the kart back on track
-    if (m_state == S_DRIVING_ON && m_shown_tick < 0)
-        m_shown_tick = frameTick();
-    if (race_active == m_race) return;
-    m_race = race_active;
+    if (m_data.m_state == S_DRIVING_ON && m_data.m_shown_tick < 0)
+        m_data.m_shown_tick = tickOfFrame();
+    if (!raceStateChanged(m_data.m_race_active, race_active)) return;
     if (!race_active)
     {
-        if (m_state == S_RESCUING)   save(m_log_dir, "race_end", false);
-        if (m_state == S_DRIVING_ON) save(m_log_dir, "no_drive", false);
-        m_state = S_DONE;
+        if (m_data.m_state == S_RESCUING)   saveResult("race_end", false);
+        if (m_data.m_state == S_DRIVING_ON) saveResult("no_drive", false);
+        m_data.m_state = S_DONE;
         return;
     }
-    m_state      = S_DRIVING;
-    m_start_tick = m_respawn_ticks = -1;
-    m_shown_tick = -1;
-    m_rescue_start_ms = m_rescue_us = -1.0;
+    m_data.m_state      = S_DRIVING;
+    m_data.m_start_tick = m_data.m_respawn_ticks = -1;
+    m_data.m_shown_tick = -1;
+    m_data.m_rescue_start_ms = m_data.m_rescue_us = -1.0;
 }
 
-// ============================================================================
-// --banana-test: a banana always attaches a parachute. banana hit (T1) ->
-// speed starts to drop (T2), and a check that the speed drops to 70%. After
-// every hit the kart drives on until max speed, then it is reset to its
-// start position.
-std::vector<BananaTestLogger::Sample> BananaTestLogger::m_samples;
-std::ostringstream   BananaTestLogger::m_rows;
-int                  BananaTestLogger::m_count = 0;
-bool                 BananaTestLogger::m_race  = false;
-AbstractKart*        BananaTestLogger::m_kart  = NULL;
-AbstractKart*        BananaTestLogger::m_reset_kart = NULL, *BananaTestLogger::m_recover_kart = NULL;
-int                  BananaTestLogger::m_recover_start = -1, BananaTestLogger::m_hit_tick = -1;
-double               BananaTestLogger::m_apply_us = -1.0;
-float                BananaTestLogger::m_speed_before = 0.0f;
-std::vector<int>     BananaTestLogger::m_frame_ticks;
+struct BananaTestLogger::Data
+{
+    struct Sample { int tick; float speed; };
+    std::vector<Sample> m_samples;
+    std::ostringstream  m_rows;
+    int                 m_event_count = 0, m_recover_start_tick = -1, m_hit_tick = -1;
+    bool                m_race_active  = false;
+    AbstractKart*       m_kart = NULL, *m_reset_kart = NULL, *m_recover_kart = NULL;
+    double              m_apply_us = -1.0;
+    float               m_speed_before = 0.0f;
+    std::vector<int>    m_frame_ticks;
+};
+BananaTestLogger::Data BananaTestLogger::m_data;
 
+// Works out the result from the speed samples taken since the banana hit.
 void BananaTestLogger::closeEvent(std::string status)
 {
-    int    react_tick = -1;
-    const char* result = NULL;
-    float prev = m_speed_before;
-    for (const Sample& s : m_samples)
+    int         react_tick = -1;
+    const char* outcome = NULL;
+    float previous_speed = m_data.m_speed_before;
+    for (const Data::Sample& sample : m_data.m_samples)
     {
-        if (react_tick < 0 && s.speed < m_speed_before - REACT_DROP)
-            react_tick = s.tick;
-        if (!result && prev - s.speed > DISTURB_DROP)
-            result = "disturbed";   // sudden drop: not the parachute
-        else if (!result && s.speed <= m_speed_before * TARGET_FRACTION)
-            result = "ok";
-        prev = s.speed;
+        if (react_tick < 0 && sample.speed < m_data.m_speed_before - BANANA_REACT_DROP)
+            react_tick = sample.tick;
+        if (!outcome && previous_speed - sample.speed > BANANA_DISTURBED_DROP)
+            outcome = "disturbed";
+        else if (!outcome && sample.speed <= m_data.m_speed_before * BANANA_SLOWED_RATIO)
+            outcome = "ok";
+        previous_speed = sample.speed;
     }
-    if (status == "ok" && !m_samples.empty())
-        status = result ? result : "not_reached";
+    if (status == "ok" && !m_data.m_samples.empty())
+        status = outcome ? outcome : "not_reached";
     const bool ok = status == "ok" && react_tick >= 0;
-    const int react_ticks = ok ? react_tick - m_hit_tick : -1;
-    // First frame that draws the react tick
-    int shown = -1;
-    for (int f : m_frame_ticks)
-        if (f > react_tick) { shown = f; break; }
-    m_rows << ++m_count << "," << status << ","
+    const int react_ticks = ok ? react_tick - m_data.m_hit_tick : -1;
+    int shown_tick = -1;
+    for (int frame_tick : m_data.m_frame_ticks)
+        if (frame_tick > react_tick) { shown_tick = frame_tick; break; }
+    m_data.m_rows << ++m_data.m_event_count << "," << status << ","
            << react_ticks << ","
-           << (ok && shown >= 0 ? shown - m_hit_tick : -1) << ","
-           << m_apply_us << "\n";
-    m_samples.clear();
-    m_frame_ticks.clear();
+           << (ok && shown_tick >= 0 ? shown_tick - m_data.m_hit_tick : -1) << ","
+           << m_data.m_apply_us << "\n";
+    m_data.m_samples.clear();
+    m_data.m_frame_ticks.clear();
     if (status != "race_end")
     {
-        m_recover_kart  = m_kart;
-        m_recover_start = tick();
+        m_data.m_recover_kart  = m_data.m_kart;
+        m_data.m_recover_start_tick = currentTick();
     }
-    m_kart = NULL;
+    m_data.m_kart = NULL;
 }
 
+// Replaces the random banana effect. Returns true if STK must skip its own handling.
 bool BananaTestLogger::onBananaHit(AbstractKart* kart, float speed)
 {
     if (!kart->getController() || kart->getController()->isPlayerController() ||
         RewindManager::get()->isRewinding())
         return false;
-    // Only the first banana after a reset is measured
-    if (m_reset_kart || m_recover_kart || m_kart ||
+    if (m_data.m_reset_kart || m_data.m_recover_kart || m_data.m_kart ||
         kart->getAttachment()->getType() != Attachment::ATTACH_NOTHING)
         return true;
 
-    const double hit_ms = ms();
+    const double hit_ms = nowMs();
     kart->getAttachment()->set(Attachment::ATTACH_PARACHUTE,
         stk_config->time2Ticks(kart->getKartProperties()->getParachuteDuration()));
-    const double apply_us = (ms() - hit_ms) * 1000.0;
-    if (!m_race) return true;
-    m_apply_us     = apply_us;
-    m_hit_tick     = tick();
-    m_speed_before = speed;
-    m_kart         = kart;
-    m_samples.clear();
-    m_frame_ticks.clear();
+    const double apply_us = (nowMs() - hit_ms) * 1000.0;
+    if (!m_data.m_race_active) return true;
+    m_data.m_apply_us     = apply_us;
+    m_data.m_hit_tick     = currentTick();
+    m_data.m_speed_before = speed;
+    m_data.m_kart         = kart;
+    m_data.m_samples.clear();
+    m_data.m_frame_ticks.clear();
     return true;
 }
 
 void BananaTestLogger::onKartUpdate(AbstractKart* kart, float speed)
 {
     if (RewindManager::get()->isRewinding()) return;
-    if (kart == m_recover_kart)
+    if (kart == m_data.m_recover_kart)
     {
         if ((kart->getAttachment()->getType() == Attachment::ATTACH_NOTHING &&
              speed >= kart->getCurrentMaxSpeed() * MAX_SPEED_TOLERANCE) ||
-            tick() - m_recover_start > stk_config->time2Ticks(RECOVER_SECONDS))
+            currentTick() - m_data.m_recover_start_tick > stk_config->time2Ticks(BANANA_TIMEOUT_SEC))
         {
-            m_reset_kart   = kart;
-            m_recover_kart = NULL;
+            m_data.m_reset_kart   = kart;
+            m_data.m_recover_kart = NULL;
         }
         return;
     }
-    if (kart != m_kart) return;
+    if (kart != m_data.m_kart) return;
     if (kart->getAttachment()->getType() != Attachment::ATTACH_PARACHUTE)
         return closeEvent("ok");
-    m_samples.push_back({tick(), speed});
-    if (tick() - m_hit_tick > stk_config->time2Ticks(TIMEOUT_SECONDS))
+    m_data.m_samples.push_back({currentTick(), speed});
+    if (currentTick() - m_data.m_hit_tick > stk_config->time2Ticks(BANANA_TIMEOUT_SEC))
         closeEvent("timeout");
 }
 
-/** Done before the race update of this tick, not inside Kart::update(). */
 void BananaTestLogger::onTick(bool race_active)
 {
-    if (!m_enabled || !race_active || !m_reset_kart ||
+    if (!m_enabled || !race_active || !m_data.m_reset_kart ||
         !World::getWorld()->isActiveRacePhase())
         return;
-    m_reset_kart->reset();
-    m_reset_kart = NULL;
+    m_data.m_reset_kart->reset();
+    m_data.m_reset_kart = NULL;
 }
 
 void BananaTestLogger::onFrame(bool race_active)
 {
     if (!m_enabled) return;
-    if (m_kart && frameTick() >= 0) m_frame_ticks.push_back(frameTick());
-    if (race_active == m_race) return;
-    m_race = race_active;
+    if (m_data.m_kart && tickOfFrame() >= 0) m_data.m_frame_ticks.push_back(tickOfFrame());
+    if (!raceStateChanged(m_data.m_race_active, race_active)) return;
     if (!race_active)
     {
-        if (m_kart) closeEvent("race_end");
-        writeCsv("banana_debuff", m_log_dir,
+        if (m_data.m_kart) closeEvent("race_end");
+        writeTestCsv("banana_debuff", m_log_dir,
                  "event_id,status,react_ticks,local_ticks,apply_us",
-                 m_rows.str());
+                 m_data.m_rows.str());
     }
-    clearRows(m_rows);
-    m_count = 0;
-    m_samples.clear();
-    m_frame_ticks.clear();
-    m_kart = m_reset_kart = m_recover_kart = NULL;
+    clearRows(m_data.m_rows);
+    m_data.m_event_count = 0;
+    m_data.m_samples.clear();
+    m_data.m_frame_ticks.clear();
+    m_data.m_kart = m_data.m_reset_kart = m_data.m_recover_kart = NULL;
 }
