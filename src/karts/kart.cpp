@@ -89,6 +89,7 @@
 #include "utils/string_utils.hpp"
 #include "utils/translation.hpp"
 #include "utils/vs.hpp"
+#include "utils/latency_tests.hpp"   // [latency tests]
 
 #include <ICameraSceneNode.h>
 #include <IDummyTransformationSceneNode.h>
@@ -1145,6 +1146,10 @@ void Kart::collectedItem(ItemState *item_state)
     switch (type)
     {
     case Item::ITEM_BANANA:
+        // [banana-test] always a parachute, T1: banana hit
+        if (BananaTestLogger::isActive() &&
+            BananaTestLogger::onBananaHit(this, m_speed))
+            break;
         m_attachment->hitBanana(item_state);
         break;
     case Item::ITEM_NITRO_SMALL:
@@ -1447,6 +1452,15 @@ void Kart::update(int ticks)
     // Update the locally maintained speed of the kart (m_speed), which 
     // is used furthermore for engine power, camera distance etc
     updateSpeed();
+    // [wall-test] check speed recovery after a wall crash
+    if (WallCrashLogger::isActive())
+        WallCrashLogger::onSpeedUpdate(this, m_speed);
+    // [fall-test] track exit -> respawn (first rescue only)
+    if (FallTestLogger::isActive())
+        FallTestLogger::onKartUpdate(this, m_speed);
+    // [banana-test] speed under the parachute
+    if (BananaTestLogger::isActive())
+        BananaTestLogger::onKartUpdate(this, m_speed);
     // Make the restitution depend on speed: this avoids collision issues,
     // otherwise a collision with high speed can see a kart being push
     // high up in the air (and out of control). So for higher speed we
@@ -1613,6 +1627,8 @@ void Kart::update(int ticks)
             fabs(getSpeed()) < 3.0f)
         {
             RescueAnimation::create(this, /*is_auto_rescue*/true);
+            if (FallTestLogger::isActive())
+                FallTestLogger::onRescueStart(this);   // [fall-test] T1
             m_last_factor_engine_sound = 0.0f;
         }
     }
@@ -1704,6 +1720,8 @@ void Kart::update(int ticks)
            !has_animation_before)
         {
             RescueAnimation::create(this);
+            if (FallTestLogger::isActive())
+                FallTestLogger::onRescueStart(this);   // [fall-test] T1
             m_last_factor_engine_sound = 0.0f;
         }
     }
@@ -1712,6 +1730,8 @@ void Kart::update(int ticks)
         if (!has_animation_before && material->isDriveReset() && isOnGround())
         {
             RescueAnimation::create(this);
+            if (FallTestLogger::isActive())
+                FallTestLogger::onRescueStart(this);   // [fall-test] T1
             m_last_factor_engine_sound = 0.0f;
         }
         else if(material->isZipper()     && isOnGround())
@@ -2334,6 +2354,9 @@ void Kart::crashed(AbstractKart *k, bool update_attachments)
  */
 void Kart::crashed(const Material *m, const Vec3 &normal)
 {
+    // [wall-test] T1: wall crash (m_speed is still the pre-crash speed)
+    if (WallCrashLogger::isActive())
+        WallCrashLogger::onCrash(this, normal, m_speed);
     if (m && !(m->getCollisionReaction() == Material::RESCUE))
         playCrashSFX(m, NULL);
 #ifdef DEBUG
@@ -2446,6 +2469,8 @@ void Kart::crashed(const Material *m, const Vec3 &normal)
         if (m->getCollisionReaction() == Material::RESCUE)
         {
             RescueAnimation::create(this);
+            if (FallTestLogger::isActive())
+                FallTestLogger::onRescueStart(this);   // [fall-test] T1
             m_last_factor_engine_sound = 0.0f;
         }
         else if (m->getCollisionReaction() == Material::PUSH_BACK)
@@ -2462,6 +2487,9 @@ void Kart::crashed(const Material *m, const Vec3 &normal)
     }   // if(m && m->getCollisionReaction() != Material::NORMAL &&
         //   !getKartAnimation())
     m_controller->crashed(m);
+    // [wall-test] T2 of crash_us
+    if (WallCrashLogger::isActive())
+        WallCrashLogger::onCrashEnd();
 }   // crashed(Material)
 
 // -----------------------------------------------------------------------------

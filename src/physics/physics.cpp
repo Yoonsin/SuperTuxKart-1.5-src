@@ -38,6 +38,8 @@
 #include "physics/irr_debug_drawer.hpp"
 #include "physics/physical_object.hpp"
 #include "physics/stk_dynamics_world.hpp"
+#include "utils/frame_load_test.hpp"   // [frame-load]
+#include "utils/latency_tests.hpp"   // [fall-test]
 #include "physics/triangle_mesh.hpp"
 #include "race/race_manager.hpp"
 #include "scriptengine/script_engine.hpp"
@@ -309,6 +311,8 @@ void Physics::update(int ticks)
             if (obj->isCrashReset())
             {
                 RescueAnimation::create(kart);
+                if (FallTestLogger::isActive())
+                    FallTestLogger::onRescueStart(kart);   // [fall-test] T1
             }
             else if (obj->isExplodeKartObject())
             {
@@ -346,6 +350,8 @@ void Physics::update(int ticks)
             {
                 AbstractKart *kart = p->getUserPointer(1)->getPointerKart();
                 RescueAnimation::create(kart);
+                if (FallTestLogger::isActive())
+                    FallTestLogger::onRescueStart(kart);   // [fall-test] T1
             }
             else if (anim->isExplodeKartObject())
             {
@@ -375,6 +381,11 @@ void Physics::update(int ticks)
         }
         // now the first object must be a projectile
         // =========================================
+        // [frame-load] the load cakes hit nothing (item projectiles do)
+        if (FrameLoadLogger::isActive() &&
+            FrameLoadLogger::ignoreProjectileHits(
+                p->getUserPointer(0)->getPointerFlyable()))
+            continue;
         if(p->getUserPointer(1)->is(UserPointer::UP_TRACK))
         {
             // Projectile hits track

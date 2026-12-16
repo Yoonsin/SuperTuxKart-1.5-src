@@ -59,6 +59,8 @@
 #include "utils/time.hpp"
 #include "utils/translation.hpp"
 #include "io/rich_presence.hpp"
+#include "utils/frame_load_test.hpp"   // [frame-load]
+#include "utils/latency_tests.hpp"   // [latency tests]
 
 #include <thread>
 
@@ -457,6 +459,8 @@ void MainLoop::run()
 
         PROFILER_PUSH_CPU_MARKER("Main loop", 0xFF, 0x00, 0xF7);
         TimePoint frame_start = std::chrono::steady_clock::now();
+        if (FrameLoadLogger::isActive())
+            FrameLoadLogger::onFrameStart();   // [frame-load]
 
         left_over_time += getLimitedDt();
         int num_steps   = stk_config->time2Ticks(left_over_time);
@@ -566,13 +570,21 @@ void MainLoop::run()
             if (!GUIEngine::isNoGraphics())
             {
                 PROFILER_PUSH_CPU_MARKER("Update Graphics", 0, 255, 255);
+                if (FrameLoadLogger::isActive())   // [frame-load]
+                    FrameLoadLogger::begin(FrameLoadLogger::S_GRAPHICS);
                 if (World::getWorld())
                     World::getWorld()->updateGraphics(frame_duration);
+                if (FrameLoadLogger::isActive())   // [frame-load]
+                    FrameLoadLogger::end(FrameLoadLogger::S_GRAPHICS);
                 PROFILER_POP_CPU_MARKER();
 
                 // Render the previous frame, and also handle all user input.
                 PROFILER_PUSH_CPU_MARKER("IrrDriver update", 0x00, 0x00, 0x7F);
+                if (FrameLoadLogger::isActive())   // [frame-load]
+                    FrameLoadLogger::begin(FrameLoadLogger::S_RENDER);
                 irr_driver->update(frame_duration);
+                if (FrameLoadLogger::isActive())   // [frame-load]
+                    FrameLoadLogger::end(FrameLoadLogger::S_RENDER);
                 PROFILER_POP_CPU_MARKER();
 
                 PROFILER_PUSH_CPU_MARKER("InputManager update", 0x7F, 0x00, 0x00);
@@ -652,13 +664,23 @@ void MainLoop::run()
                 bool race_tick_active = world != nullptr && world->isActiveRacePhaseIncludingPause();
                 input_manager->updateAutoInput(race_tick_active);
                 input_manager->updateAutoAccel(race_tick_active);
+                ItemLatencyLogger::onTick(race_tick_active);   // [item-latency]
+                WallCrashLogger::onTick(race_tick_active);     // [wall-test]
+                BananaTestLogger::onTick(race_tick_active);    // [banana-test]
+
+                if (FrameLoadLogger::isActive())
+                    FrameLoadLogger::onTick();   // [frame-load]
 
                 PROFILER_PUSH_CPU_MARKER("Race simulation", 0, 255, 255);
                 if (profiler.getProfileLogging()) inner_dt = getTimeMilliseconds();
+                if (FrameLoadLogger::isActive())   // [frame-load]
+                    FrameLoadLogger::begin(FrameLoadLogger::S_UPDATE);
                 if (World::getWorld())
                 {
                     updateRace(1, fast_forward);
                 }
+                if (FrameLoadLogger::isActive())   // [frame-load]
+                    FrameLoadLogger::end(FrameLoadLogger::S_UPDATE);
                 if (profiler.getProfileLogging()) inner_dt = getTimeMilliseconds() - inner_dt;
                 PROFILER_POP_CPU_MARKER();
 
@@ -722,6 +744,12 @@ void MainLoop::run()
                 STKHost::get()->updateDiscrepancyLogging(race_active);
             }
             profiler.updateProfileLog(race_active);
+            if (FrameLoadLogger::isActive())
+                FrameLoadLogger::updateLog(race_active);   // [frame-load]
+            ItemLatencyLogger::onFrame(race_active);   // [item-latency]
+            WallCrashLogger::onFrame(race_active);     // [wall-test]
+            FallTestLogger::onFrame(race_active);      // [fall-test]
+            BananaTestLogger::onFrame(race_active);    // [banana-test]
 
             // Do it after all pending rewinding is done
             if (World::getWorld() && RewindManager::isEnabled())
@@ -790,6 +818,11 @@ void MainLoop::run()
     }  // while !m_abort
 
     profiler.finishProfileLog();
+    // Save results of a race that is still running
+    ItemLatencyLogger::onFrame(false);   // [item-latency]
+    WallCrashLogger::onFrame(false);     // [wall-test]
+    FallTestLogger::onFrame(false);      // [fall-test]
+    BananaTestLogger::onFrame(false);    // [banana-test]
 
 #ifdef WIN32
     if (parent != 0 && parent != INVALID_HANDLE_VALUE)
