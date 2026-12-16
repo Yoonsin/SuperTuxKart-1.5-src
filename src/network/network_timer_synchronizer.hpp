@@ -62,6 +62,7 @@ public:
 
         if (m_force_set_timer.load() == true)
         {
+            m_times.clear();
             m_force_set_timer.store(false);
             m_synchronised.store(true);
             STKHost::get()->setNetworkTimer(server_time + (uint64_t)(ping / 2));

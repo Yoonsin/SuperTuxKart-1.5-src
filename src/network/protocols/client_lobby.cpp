@@ -1205,6 +1205,11 @@ void ClientLobby::raceFinished(Event* event)
     ProtocolManager::lock()->findAndTerminate(PROTOCOL_GAME_EVENTS);
     ProtocolManager::lock()->findAndTerminate(PROTOCOL_CONTROLLER_EVENTS);
     m_state.store(RACE_FINISHED);
+
+    if (STKHost::existHost() && STKHost::get()->getNetworkTimerSynchronizer())
+    {
+		STKHost::get()->getNetworkTimerSynchronizer()->resynchroniseTimer();
+    }
 }   // raceFinished
 
 //-----------------------------------------------------------------------------
@@ -1213,6 +1218,8 @@ void ClientLobby::raceFinished(Event* event)
  */
 void ClientLobby::backToLobby(Event *event)
 {
+    const bool was_rase_finished = m_state.load() == RACE_FINISHED;
+
     // In case the user opened a user info dialog
     GUIEngine::ModalDialog::dismiss();
     GUIEngine::ScreenKeyboard::dismiss();
@@ -1221,6 +1228,11 @@ void ClientLobby::backToLobby(Event *event)
     setup();
     m_auto_started = false;
     m_state.store(CONNECTED);
+
+    if (!was_rase_finished && STKHost::existHost() && STKHost::get()->getNetworkTimerSynchronizer())
+    {
+        STKHost::get()->getNetworkTimerSynchronizer()->resynchroniseTimer();
+    }
 
     if (RaceEventManager::get())
     {
