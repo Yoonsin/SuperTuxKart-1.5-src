@@ -70,10 +70,24 @@ private:
     float m_min_adjust_length, m_max_adjust_length, m_min_adjust_speed,
         m_max_adjust_time, m_adjust_length_threshold;
 
+protected:
+    int m_network_kart_id = 0;
+    std::string m_network_kart_name = "kart";
+    bool m_is_kart = false;
+    bool m_is_local_kart = false;
+
 public:
     SmoothNetworkBody(bool enable = false);
     // ------------------------------------------------------------------------
     virtual ~SmoothNetworkBody() {}
+    // ------------------------------------------------------------------------
+    void setNetworkKartInfo(int kart_id, const std::string& name, bool is_local = false)
+    {
+		m_is_kart = true;
+        m_network_kart_id = kart_id;
+        m_network_kart_name = name;
+        m_is_local_kart = is_local;
+    }
     // ------------------------------------------------------------------------
     void reset()
     {

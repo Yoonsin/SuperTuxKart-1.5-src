@@ -33,7 +33,9 @@
 #include "network/network_string.hpp"
 #include "network/rewind_manager.hpp"
 #include "utils/stk_process.hpp"
+#include "utils/experiment_logger.hpp"
 #include "utils/string_utils.hpp"
+#include "utils/latency_tests.hpp"   // [latency tests]
 
 #include <typeinfo>
 
@@ -152,6 +154,14 @@ void ProjectileManager::updateServer(int ticks)
             if (he)
                 addHitEffect(he);
 
+            // [score-log] 득점하지 못하고 사라지는 볼링공은 MISS 기록
+            if (p->second->getType() == PowerupManager::POWERUP_BOWLING &&
+                !p->second->hasScored() && ExperimentLogger::shouldLogShot())
+            {
+                ExperimentLogger::get()->logShot(p->second->getCreatedTicks(),
+                    p->second->getOwnerId(), -1);
+            }
+
             p->second->onDeleteFlyable();
             // Flyables will be deleted by computeError in client
             if (!NetworkConfig::get()->isNetworking() ||
@@ -203,6 +213,9 @@ std::shared_ptr<Flyable>
     // This cannot be done in constructor because of virtual function
     f->onFireFlyable();
     m_active_projectiles[uid] = f;
+    // [item-latency] T2: projectile created and fired
+    if (ItemLatencyLogger::isActive())
+        ItemLatencyLogger::onProjectileCreated(kart, type);
     if (RewindManager::get()->isEnabled())
         f->addForRewind(uid);
 

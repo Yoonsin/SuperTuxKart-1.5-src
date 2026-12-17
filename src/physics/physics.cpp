@@ -32,11 +32,14 @@
 #include "modes/soccer_world.hpp"
 #include "modes/world.hpp"
 #include "network/network_config.hpp"
+#include "network/stk_host.hpp"
 #include "karts/explosion_animation.hpp"
 #include "physics/btKart.hpp"
 #include "physics/irr_debug_drawer.hpp"
 #include "physics/physical_object.hpp"
 #include "physics/stk_dynamics_world.hpp"
+#include "utils/frame_load_test.hpp"   // [frame-load]
+#include "utils/latency_tests.hpp"   // [fall-test]
 #include "physics/triangle_mesh.hpp"
 #include "race/race_manager.hpp"
 #include "scriptengine/script_engine.hpp"
@@ -46,6 +49,44 @@
 #include "utils/stk_process.hpp"
 
 #include <IVideoDriver.h>
+
+//=============================================================================
+/** [auto-item-fire] Broadphase filter that lets two bowling balls pass
+ *  through each other, so that simultaneously fired balls are not cancelled
+ *  and both can reach the opposing kart. Everything else collides as usual.
+ */
+struct BowlingPassThroughFilter : public btOverlapFilterCallback
+{
+    virtual bool needBroadphaseCollision(btBroadphaseProxy* proxy0,
+                                         btBroadphaseProxy* proxy1) const OVERRIDE
+    {
+        // Default bullet group/mask test
+        bool collides =
+            (proxy0->m_collisionFilterGroup & proxy1->m_collisionFilterMask) != 0 &&
+            (proxy1->m_collisionFilterGroup & proxy0->m_collisionFilterMask) != 0;
+        if (!collides || !UserConfigParams::m_auto_item_fire)
+            return collides;
+
+        const btCollisionObject* obj0 =
+            static_cast<const btCollisionObject*>(proxy0->m_clientObject);
+        const btCollisionObject* obj1 =
+            static_cast<const btCollisionObject*>(proxy1->m_clientObject);
+        if (!obj0 || !obj1) return collides;
+
+        const UserPointer* up0 = (UserPointer*)(obj0->getUserPointer());
+        const UserPointer* up1 = (UserPointer*)(obj1->getUserPointer());
+        if (up0 && up1 &&
+            up0->is(UserPointer::UP_FLYABLE) &&
+            up1->is(UserPointer::UP_FLYABLE) &&
+            up0->getPointerFlyable()->getType() == PowerupManager::POWERUP_BOWLING &&
+            up1->getPointerFlyable()->getType() == PowerupManager::POWERUP_BOWLING)
+            return false;
+
+        return collides;
+    }   // needBroadphaseCollision
+};   // BowlingPassThroughFilter
+
+static BowlingPassThroughFilter g_bowling_pass_through_filter;
 
 //=============================================================================
 Physics* g_physics[PT_COUNT];
@@ -94,6 +135,9 @@ void Physics::init(const Vec3 &world_min, const Vec3 &world_max)
                                                  m_axis_sweep,
                                                  this,
                                                  m_collision_conf);
+    // [auto-item-fire] Bowling balls pass through each other
+    m_dynamics_world->getPairCache()
+        ->setOverlapFilterCallback(&g_bowling_pass_through_filter);
     m_karts_to_delete.clear();
     m_dynamics_world->setGravity(
         btVector3(0.0f,
@@ -267,6 +311,8 @@ void Physics::update(int ticks)
             if (obj->isCrashReset())
             {
                 RescueAnimation::create(kart);
+                if (FallTestLogger::isActive())
+                    FallTestLogger::onRescueStart(kart);   // [fall-test] T1
             }
             else if (obj->isExplodeKartObject())
             {
@@ -304,6 +350,8 @@ void Physics::update(int ticks)
             {
                 AbstractKart *kart = p->getUserPointer(1)->getPointerKart();
                 RescueAnimation::create(kart);
+                if (FallTestLogger::isActive())
+                    FallTestLogger::onRescueStart(kart);   // [fall-test] T1
             }
             else if (anim->isExplodeKartObject())
             {
@@ -333,6 +381,11 @@ void Physics::update(int ticks)
         }
         // now the first object must be a projectile
         // =========================================
+        // [frame-load] the load cakes hit nothing (item projectiles do)
+        if (FrameLoadLogger::isActive() &&
+            FrameLoadLogger::ignoreProjectileHits(
+                p->getUserPointer(0)->getPointerFlyable()))
+            continue;
         if(p->getUserPointer(1)->is(UserPointer::UP_TRACK))
         {
             // Projectile hits track
@@ -444,6 +497,18 @@ void Physics::KartKartCollision(AbstractKart *kart_a,
     // fix the attachments for the other kart.
     kart_a->crashed(kart_b, /*handle_attachments*/true);
     kart_b->crashed(kart_a, /*handle_attachments*/false);
+
+    if (STKHost::isDiscrepancyLoggingEnabled() && STKHost::existHost())
+    {
+        STKHost::get()->recordKartCollision(
+            kart_a->getWorldKartId(),
+            kart_a->getIdent(),
+            kart_b->getWorldKartId(),
+            kart_b->getIdent(),
+            kart_a->getBody()->getWorldTransform().getOrigin(),
+            kart_b->getBody()->getWorldTransform().getOrigin()
+        );
+    }
 
     AbstractKart *left_kart, *right_kart;
 

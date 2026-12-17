@@ -21,6 +21,7 @@
 #include "config/stk_config.hpp"
 #include "config/user_config.hpp"
 #include "io/file_manager.hpp"
+#include "modes/world.hpp"
 #include "network/event.hpp"
 #include "network/game_setup.hpp"
 #include "network/network.hpp"
@@ -37,6 +38,7 @@
 #include "network/stk_ipv6.hpp"
 #include "network/stk_peer.hpp"
 #include "utils/log.hpp"
+#include "utils/file_utils.hpp"
 #include "utils/string_utils.hpp"
 #include "utils/time.hpp"
 #include "utils/vs.hpp"
@@ -71,12 +73,20 @@
 #include <string>
 #include <utility>
 #include <fstream>
+#include <iomanip>
+#include <locale>
+#include <sstream>
 #include "enet/time.h"
 
 STKHost *STKHost::m_stk_host[PT_COUNT];
 bool     STKHost::m_enable_console = false;
-bool     STKHost::m_rtt_log_enabled = false;
+bool     STKHost::m_rtt_log_enabled = true;
 std::string  STKHost::m_rtt_log_directory = "";
+bool     STKHost::m_traffic_log_enabled = false;
+std::string  STKHost::m_traffic_log_directory;
+bool     STKHost::m_discrepancy_log_enabled = true;
+bool     STKHost::m_auto_drive_enabled = false;
+std::string  STKHost::m_discrepancy_log_directory = "";
 
 std::shared_ptr<LobbyProtocol> STKHost::create(ChildLoop* cl)
 {
@@ -329,8 +339,17 @@ void STKHost::init()
     m_network          = NULL;
 	m_rtt_logging      = false;
 	m_next_rtt_probe_ms = 0;
+	m_discrepancy_logging = false;
     m_exit_timeout.store(std::numeric_limits<uint64_t>::max());
     m_client_ping.store(0);
+    m_upload_speed.store(0);
+    m_download_speed.store(0);
+    m_speed_sample_ms = StkTime::getMonoTimeMs();
+    m_sent_bytes = m_received_bytes = 0;
+    m_traffic_sample_ms = m_traffic_sent_bytes = m_traffic_received_bytes = 0;
+    m_traffic_collecting = false;
+    m_traffic_race_active.store(false);
+    m_traffic_failed = false;
 
     // Start with initialising ENet
     // ============================
@@ -364,6 +383,7 @@ STKHost::~STKHost()
         m_client_loop->abort();
 
     NetworkConfig::get()->clearActivePlayersForClient();
+    m_traffic_race_active.store(false);
     requestShutdown();
     if (m_network_console.joinable())
         m_network_console.join();
@@ -371,7 +391,9 @@ STKHost::~STKHost()
     disconnectAllPeers(true/*timeout_waiting*/);
     Network::closeLog();
     stopListening();
+    updateTrafficLogging(false);
     finishRTTLogging();
+    finishDiscrepancyLogging();
 
     // Drop all unsent packets
     for (auto& p : m_enet_cmd)
@@ -777,6 +799,7 @@ void STKHost::setErrorMessage(const irr::core::stringw &message)
  */
 void STKHost::startListening()
 {
+    m_speed_sample_ms = StkTime::getMonoTimeMs();
     m_exit_timeout.store(std::numeric_limits<uint64_t>::max());
     m_listening_thread = std::thread(std::bind(&STKHost::mainLoop, this,
         STKProcess::getType()));
@@ -832,7 +855,6 @@ void STKHost::mainLoop(ProcessType pt)
     }
 
     uint64_t last_ping_time = StkTime::getMonoTimeMs();
-    uint64_t last_update_speed_time = StkTime::getMonoTimeMs();
     uint64_t last_ping_time_update_for_client = StkTime::getMonoTimeMs();
     std::map<std::string, uint64_t> ctp;
     while (m_exit_timeout.load() > StkTime::getMonoTimeMs())
@@ -846,16 +868,7 @@ void STKHost::mainLoop(ProcessType pt)
                 it++;
         }
 
-        if (last_update_speed_time < StkTime::getMonoTimeMs())
-        {
-            // Update upload / download speed per second
-            last_update_speed_time = StkTime::getMonoTimeMs() + 1000;
-            m_upload_speed.store(getNetwork()->getENetHost()->totalSentData);
-            m_download_speed.store(
-                getNetwork()->getENetHost()->totalReceivedData);
-            getNetwork()->getENetHost()->totalSentData = 0;
-            getNetwork()->getENetHost()->totalReceivedData = 0;
-        }
+        updateNetworkStats();
 
         auto sl = LobbyProtocol::get<ServerLobby>();
         if (direct_socket && sl && sl->waitingForPlayers())
@@ -1062,6 +1075,7 @@ void STKHost::mainLoop(ProcessType pt)
         bool need_ping_update = false;
         while (enet_host_service(host, &event, 10) != 0)
         {
+            updateNetworkStats();
             updateRTTProbes();
             auto lp = LobbyProtocol::get<LobbyProtocol>();
             if (!is_server &&
@@ -1232,6 +1246,8 @@ void STKHost::mainLoop(ProcessType pt)
                 delete stk_event;
         }   // while enet_host_service
     }   // while m_exit_timeout.load() > StkTime::getMonoTimeMs()
+    m_traffic_race_active.store(false);
+    updateNetworkStats();
     delete direct_socket;
     Log::info("STKHost", "Listening has been stopped.");
 }   // mainLoop
@@ -1651,6 +1667,166 @@ uint16_t STKHost::getPrivatePort() const
     return m_network->getPort();
 }  // getPrivatePort
 
+// ----------------------------------------------------------------------------
+void STKHost::updateNetworkStats()
+{
+    ENetHost* host = getNetwork()->getENetHost();
+    const uint64_t now = StkTime::getMonoTimeMs();
+    const uint64_t sent = m_sent_bytes + host->totalSentData;
+    const uint64_t received = m_received_bytes + host->totalReceivedData;
+    const bool active = m_traffic_race_active.load() && !requestedShutdown();
+
+    if (active && !m_traffic_collecting)
+    {
+        m_traffic_sample_ms = now;
+        m_traffic_sent_bytes = sent;
+        m_traffic_received_bytes = received;
+        m_traffic_collecting = true;
+    }
+    else if (m_traffic_collecting &&
+             (!active || now - m_traffic_sample_ms >= 1000))
+    {
+        TrafficRecord record{};
+        record.client_time_ms = now;
+        record.interval_ms = now - m_traffic_sample_ms;
+        record.upload_bytes = sent - m_traffic_sent_bytes;
+        record.download_bytes = received - m_traffic_received_bytes;
+        record.server_time_offset_ms = -m_network_timer.load();
+        record.ping_ms = getClientPingToServer();
+        record.timer_synced = m_nts && m_nts->isSynchronised();
+        record.last = !active;
+        {
+            std::lock_guard<std::mutex> lock(m_traffic_mutex);
+            m_traffic_records.push_back(record);
+        }
+        m_traffic_sample_ms = now;
+        m_traffic_sent_bytes = sent;
+        m_traffic_received_bytes = received;
+        m_traffic_collecting = active;
+    }
+
+    const uint64_t interval = now - m_speed_sample_ms;
+    if (interval >= 1000)
+    {
+        m_upload_speed.store(host->totalSentData * 1000.0 / interval);
+        m_download_speed.store(host->totalReceivedData * 1000.0 / interval);
+        m_sent_bytes = sent;
+        m_received_bytes = received;
+        host->totalSentData = host->totalReceivedData = 0;
+        m_speed_sample_ms = now;
+    }
+}
+
+// ----------------------------------------------------------------------------
+void STKHost::updateTrafficLogging(bool race_active)
+{
+    if (!m_traffic_log_enabled)
+        return;
+    m_traffic_race_active.store(race_active && !m_traffic_failed);
+    std::vector<TrafficRecord> records;
+    {
+        std::lock_guard<std::mutex> lock(m_traffic_mutex);
+        records.swap(m_traffic_records);
+    }
+    for (const TrafficRecord& record : records)
+    {
+        if (m_traffic_failed)
+            break;
+        m_traffic_pending_records.push_back(record);
+        if (record.last)
+        {
+            writeTrafficLog();
+            m_traffic_pending_records.clear();
+            if (m_traffic_failed)
+                m_traffic_race_active.store(false);
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+void STKHost::writeTrafficLog()
+{
+    if (!std::any_of(m_traffic_pending_records.begin(), m_traffic_pending_records.end(),
+        [](const TrafficRecord& r) { return r.interval_ms || r.upload_bytes || r.download_bytes; }))
+        return;
+
+    const bool is_server = NetworkConfig::get()->isServer();
+    const std::string role = is_server ? "server" : "client";
+    const time_t now = time(nullptr);
+    struct tm local_time = {};
+#ifdef WIN32
+    localtime_s(&local_time, &now);
+    const unsigned long pid = GetCurrentProcessId();
+#else
+    localtime_r(&now, &local_time);
+    const unsigned long pid = (unsigned long)getpid();
+#endif
+    char timestamp[32];
+    strftime(timestamp, sizeof(timestamp), "%Y%m%d_%H%M%S", &local_time);
+    static std::atomic<unsigned> sequence(0);
+    std::string path;
+    if (!m_traffic_log_directory.empty())
+        file_manager->checkAndCreateDirectoryP(m_traffic_log_directory);
+    do
+    {
+        const std::string name = "traffic_log_" + role + "_" +
+            std::string(timestamp) + "_" + std::to_string(pid) + "_" +
+            std::to_string(sequence.fetch_add(1)) + ".csv";
+        path = m_traffic_log_directory.empty() ?
+            file_manager->getUserConfigFile(name) : m_traffic_log_directory + "/" + name;
+    } while (file_manager->fileExists(path));
+    FILE* file = FileUtils::fopenU8Path(path, "w");
+    if (!file)
+    {
+        Log::error("TrafficLog", "Cannot open traffic CSV: %s", path.c_str());
+        m_traffic_failed = true;
+        return;
+    }
+
+    std::ostringstream csv;
+    csv.imbue(std::locale::classic());
+    csv << std::fixed << std::setprecision(6)
+        << (is_server ? "server_local_time_ms" : "client_time_ms")
+        << ",server_time_ms,server_time_offset_ms,timer_synced,"
+           "ping_ms,one_way_estimate_ms,interval_ms,upload_bytes,download_bytes,"
+           "upload_kib_s,download_kib_s,upload_kbps,download_kbps\n";
+    for (const TrafficRecord& record : m_traffic_pending_records)
+    {
+        if (!record.interval_ms && !record.upload_bytes && !record.download_bytes)
+            continue;
+        csv << record.client_time_ms << ','
+            << (int64_t)record.client_time_ms + record.server_time_offset_ms << ','
+            << record.server_time_offset_ms << ',';
+        // The server is the clock reference; client sync and ping do not apply.
+        if (is_server)
+            csv << ",,";
+        else
+            csv << record.timer_synced << ',' << record.ping_ms << ',' << record.ping_ms / 2.0;
+        csv << ',' << record.interval_ms << ',' << record.upload_bytes << ','
+            << record.download_bytes << ',';
+        if (record.interval_ms)
+        {
+            const double upload = record.upload_bytes * 1000.0 / record.interval_ms;
+            const double download = record.download_bytes * 1000.0 / record.interval_ms;
+            csv << upload / 1024.0 << ',' << download / 1024.0 << ','
+                << upload * 8.0 / 1000.0 << ',' << download * 8.0 / 1000.0;
+        }
+        else
+            csv << ",,,"; // A sub-millisecond final interval has no defined rate.
+        csv << '\n';
+    }
+    const std::string contents = csv.str();
+    const bool written = fwrite(contents.data(), 1, contents.size(), file) == contents.size();
+    const int closed = fclose(file);
+    if (!written || closed != 0)
+    {
+        Log::error("TrafficLog", "Failed to write traffic CSV: %s", path.c_str());
+        m_traffic_failed = true;
+    }
+    else
+        Log::info("TrafficLog", "Saved traffic CSV: %s", path.c_str());
+}
+
 void STKHost::recordRTT(ENetPeer* enet_peer, const ENetRTTSample& sample)
 {
     if (!m_rtt_logging.load(std::memory_order_acquire))
@@ -1725,7 +1901,13 @@ void STKHost::finishRTTLogging()
     std::strftime(buffer, sizeof(buffer), "%Y%m%d_%H%M%S", now);
     const std::string role = NetworkConfig::get()->isServer() ? "server" : "client";
     const std::string file_name = "rtt_log_" + role + "_" + std::string(buffer) + ".csv";
-	const std::string file_path = ((!m_rtt_log_directory.empty()) ? m_rtt_log_directory + "/" : "./") + file_name;
+    if (!m_rtt_log_directory.empty() && file_manager)
+    {
+        file_manager->checkAndCreateDirectoryP(m_rtt_log_directory);
+    }
+    const std::string file_path = m_rtt_log_directory.empty() ?
+        (file_manager ? file_manager->getUserConfigFile(file_name) : "./" + file_name) :
+        m_rtt_log_directory + "/" + file_name;
     
     std::ofstream out(file_path.c_str(),std::ios::out | std::ios::trunc);
     
@@ -1800,4 +1982,163 @@ void ENET_CALLBACK STKHost::rawRTTCallback(void* user_data, ENetPeer* enet_peer,
     {
         Log::error("RawRTT", "Failed to record RTT: %s", e.what());
     }
+}
+
+void STKHost::updateDiscrepancyLogging(bool race_active)
+{
+    if (!isDiscrepancyLoggingEnabled())
+        return;
+
+    if (!race_active)
+    {
+        finishDiscrepancyLogging();
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(m_discrepancy_mutex);
+
+    if (m_discrepancy_logging.load(std::memory_order_relaxed))
+        return;
+
+    m_discrepancy_records.clear();
+    m_discrepancy_logging.store(true, std::memory_order_release);
+}
+
+void STKHost::finishDiscrepancyLogging()
+{
+    std::vector<DiscrepancyRecord> records;
+
+    {
+        std::lock_guard<std::mutex> lock(m_discrepancy_mutex);
+
+        if (!m_discrepancy_logging.load(std::memory_order_relaxed))
+            return;
+
+        m_discrepancy_logging.store(false, std::memory_order_release);
+        records.swap(m_discrepancy_records);
+    }
+
+    // Set Time Format (YYYYMMDD_HHMMSS)
+    StkTime::TimeType t = StkTime::getTimeSinceEpoch();
+    struct tm* now = std::localtime(&t);
+    char buffer[32];
+    std::strftime(buffer, sizeof(buffer), "%Y%m%d_%H%M%S", now);
+    const std::string role = NetworkConfig::get()->isServer() ? "server" : "client";
+    const std::string file_name = "discrepancy_log_" + role + "_" + std::string(buffer) + ".csv";
+    if (!m_discrepancy_log_directory.empty() && file_manager)
+    {
+        file_manager->checkAndCreateDirectoryP(m_discrepancy_log_directory);
+    }
+    const std::string file_path = m_discrepancy_log_directory.empty() ?
+        (file_manager ? file_manager->getUserConfigFile(file_name) : "./" + file_name) :
+        m_discrepancy_log_directory + "/" + file_name;
+
+    std::ofstream out(file_path.c_str(), std::ios::out | std::ios::trunc);
+    if (!out.is_open())
+    {
+        Log::error("Discrepancy", "Failed to open discrepancy CSV file: %s", file_path.c_str());
+        return;
+    }
+
+    out << "Race_Ticks,Category,Kart_ID,Player_Name,Client_X,Client_Y,Client_Z,"
+        << "Server_X,Server_Y,Server_Z,Error_Distance_m,Rotation_Diff_deg,Rewound_Ticks,Event_Name,Status\n";
+
+    for (const auto& r : records)
+    {
+        std::string cat = (r.type == DiscrepancyType::SPATIAL) ? "SPATIAL" :
+                          (r.type == DiscrepancyType::COLLISION_ROLLBACK) ? "COLLISION_ROLLBACK" : "EVENT_HIT";
+
+        out << r.race_ticks << ","
+            << cat << ","
+            << r.kart_id << ","
+            << "\"" << r.player_name << "\","
+            << r.client_pos.getX() << "," << r.client_pos.getY() << "," << r.client_pos.getZ() << ","
+            << r.server_pos.getX() << "," << r.server_pos.getY() << "," << r.server_pos.getZ() << ","
+            << r.error_distance << ","
+            << r.rotation_diff_deg << ","
+            << r.rewound_ticks << ","
+            << "\"" << r.event_name << "\","
+            << "\"" << r.status << "\"\n";
+    }
+    out.close();
+    Log::info("Discrepancy", "Discrepancy log saved: %s (%zu rows)", file_path.c_str(), records.size());
+}
+
+void STKHost::recordSpatialError(int kart_id, const std::string& name,
+                                 const Vec3& client_pos, const Vec3& server_pos,
+                                 float error_dist, float rotation_diff_deg)
+{
+    if (!m_discrepancy_logging.load(std::memory_order_acquire))
+        return;
+
+    DiscrepancyRecord r{};
+    r.race_ticks = World::getWorld() ? World::getWorld()->getTicksSinceStart() : 0;
+    r.type = DiscrepancyType::SPATIAL;
+    r.kart_id = kart_id;
+    r.player_name = name;
+    r.client_pos = client_pos;
+    r.server_pos = server_pos;
+    r.error_distance = error_dist;
+    r.rotation_diff_deg = rotation_diff_deg;
+
+    std::lock_guard<std::mutex> lock(m_discrepancy_mutex);
+    m_discrepancy_records.push_back(r);
+}
+
+void STKHost::recordRollback(int now_ticks, int exact_rewind_ticks)
+{
+    if (!m_discrepancy_logging.load(std::memory_order_acquire))
+        return;
+
+    DiscrepancyRecord r{};
+    r.race_ticks = now_ticks;
+    r.type = DiscrepancyType::COLLISION_ROLLBACK;
+    r.kart_id = -1;
+    r.player_name = "network_world";
+    r.rewound_ticks = now_ticks - exact_rewind_ticks;
+    r.event_name = "ROLLBACK";
+    r.status = "EXECUTED";
+
+    std::lock_guard<std::mutex> lock(m_discrepancy_mutex);
+    m_discrepancy_records.push_back(r);
+}
+
+void STKHost::recordKartCollision(int kart_a_id, const std::string& kart_a_name,
+                                  int kart_b_id, const std::string& kart_b_name,
+                                  const Vec3& pos_a, const Vec3& pos_b)
+{
+    if (!m_discrepancy_logging.load(std::memory_order_acquire))
+        return;
+
+    DiscrepancyRecord r{};
+    r.race_ticks = World::getWorld() ? World::getWorld()->getTicksSinceStart() : 0;
+    r.type = DiscrepancyType::COLLISION_ROLLBACK;
+    r.kart_id = kart_a_id;
+    r.player_name = kart_a_name + "_vs_" + kart_b_name;
+    r.client_pos = pos_a;
+    r.server_pos = pos_b;
+    r.error_distance = (pos_a - pos_b).length();
+    r.event_name = "KART_COLLISION";
+    r.status = "COLLIDED";
+
+    std::lock_guard<std::mutex> lock(m_discrepancy_mutex);
+    m_discrepancy_records.push_back(r);
+}
+
+void STKHost::recordEventDiscrepancy(const std::string& event_name,
+                                     int shooter_id, int target_id, const std::string& status)
+{
+    if (!m_discrepancy_logging.load(std::memory_order_acquire))
+        return;
+
+    DiscrepancyRecord r{};
+    r.race_ticks = World::getWorld() ? World::getWorld()->getTicksSinceStart() : 0;
+    r.type = DiscrepancyType::EVENT_HIT;
+    r.kart_id = shooter_id;
+    r.player_name = "Target_" + StringUtils::toString(target_id);
+    r.event_name = event_name;
+    r.status = status;
+
+    std::lock_guard<std::mutex> lock(m_discrepancy_mutex);
+    m_discrepancy_records.push_back(r);
 }

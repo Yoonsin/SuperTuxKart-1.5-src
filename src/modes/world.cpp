@@ -80,6 +80,7 @@
 #include "tracks/track_object.hpp"
 #include "tracks/track_object_manager.hpp"
 #include "utils/constants.hpp"
+#include "utils/frame_load_test.hpp"   // [frame-load]
 #include "utils/profiler.hpp"
 #include "utils/translation.hpp"
 #include "utils/string_utils.hpp"
@@ -222,8 +223,8 @@ void World::init()
 
     // Shuffles the start transforms with playing 3-strikes or free for all battles.
     if ((RaceManager::get()->getMinorMode() == RaceManager::MINOR_MODE_3_STRIKES ||
-        RaceManager::get()->getMinorMode() == RaceManager::MINOR_MODE_FREE_FOR_ALL) &&
-        !NetworkConfig::get()->isNetworking())
+         (RaceManager::get()->getMinorMode() == RaceManager::MINOR_MODE_FREE_FOR_ALL&&!UserConfigParams::m_auto_item_fire)) &&
+         !NetworkConfig::get()->isNetworking())
     {
         track->shuffleStartTransforms();
     }
@@ -565,8 +566,8 @@ std::shared_ptr<AbstractKart> World::createKart
         {
             controller = new LocalPlayerController(new_kart.get(),
                 local_player_id, handicap);
-            const PlayerProfile* p = StateManager::get()
-                ->getActivePlayer(local_player_id)->getConstProfile();
+            auto ap = StateManager::get()->getActivePlayer(local_player_id);
+            const PlayerProfile* p = ap ? ap->getConstProfile() : nullptr;
             if (p && p->getDefaultKartColor() > 0.0f)
             {
                 ri->setHue(p->getDefaultKartColor());
@@ -1242,6 +1243,8 @@ void World::update(int ticks)
     PROFILER_POP_CPU_MARKER();
 
     PROFILER_PUSH_CPU_MARKER("World::update (Kart::upate)", 0x40, 0x7F, 0x00);
+    if (FrameLoadLogger::isActive())   // [frame-load]
+        FrameLoadLogger::begin(FrameLoadLogger::S_KARTS);
 
     // Update all the karts. This in turn will also update the controller,
     // which causes all AI steering commands set. So in the following
@@ -1257,15 +1260,25 @@ void World::update(int ticks)
         if (isStartPhase())
             m_karts[i]->makeKartRest();
     }
+    if (FrameLoadLogger::isActive())   // [frame-load]
+        FrameLoadLogger::end(FrameLoadLogger::S_KARTS);
     PROFILER_POP_CPU_MARKER();
     if (RaceManager::get()->isRecordingRace()) ReplayRecorder::get()->update(ticks);
 
     PROFILER_PUSH_CPU_MARKER("World::update (projectiles)", 0xa0, 0x7F, 0x00);
+    if (FrameLoadLogger::isActive())   // [frame-load]
+        FrameLoadLogger::begin(FrameLoadLogger::S_PROJECTILES);
     ProjectileManager::get()->update(ticks);
+    if (FrameLoadLogger::isActive())   // [frame-load]
+        FrameLoadLogger::end(FrameLoadLogger::S_PROJECTILES);
     PROFILER_POP_CPU_MARKER();
 
     PROFILER_PUSH_CPU_MARKER("World::update (physics)", 0xa0, 0x7F, 0x00);
+    if (FrameLoadLogger::isActive())   // [frame-load]
+        FrameLoadLogger::begin(FrameLoadLogger::S_PHYSICS);
     Physics::get()->update(ticks);
+    if (FrameLoadLogger::isActive())   // [frame-load]
+        FrameLoadLogger::end(FrameLoadLogger::S_PHYSICS);
     PROFILER_POP_CPU_MARKER();
     Evaluation* evaluation = Evaluation::get();
     //최근 수정

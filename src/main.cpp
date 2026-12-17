@@ -294,8 +294,11 @@ extern "C" {
 #include "utils/profiler.hpp"
 #include "utils/stk_process.hpp"
 #include "utils/string_utils.hpp"
+#include "utils/experiment_logger.hpp"
 #include "utils/translation.hpp"
 #include "io/rich_presence.hpp"
+#include "utils/frame_load_test.hpp"   // [frame-load]
+#include "utils/latency_tests.hpp"   // [latency tests]
 
 #include <IrrlichtDevice.h>
 
@@ -627,12 +630,39 @@ void cmdLineHelp()
     "       --benchmark        Start Benchmark Mode, save results and exit. \n"
     "       --rtt-log          Save RTT (Round Trip Time) log data.\n"
     "       --rtt-log-dir=DIR  Set the RTT log output directory.\n"
+    "       --traffic-log      Sample traffic every 1 s; save CSV when each multiplayer race ends.\n"
+    "       --traffic-log-dir=DIR Set the traffic log output directory.\n"
+    "       --discrepancy-log  Save gameplay discrepancy (spatial, collision, event) log data.\n"
+    "       --discrepancy-log-dir=DIR Set the discrepancy log output directory.\n"
+    "       --auto-drive       Enable AI auto-driving controller for local players.\n"
     "       --profile-log      Save profiler data for each multiplayer race.\n"
     "       --profile-log-dir=DIR  Set the profile log output directory.\n"
+    "       --auto-item-avoid  Auto dodge after firing in --auto-item-fire mode.\n"
+    "       --manual-item-avoid Manual dodge (D key / look-back button) in --auto-item-fire mode.\n"
+    "       --score-log        Save bowling HIT/MISS score log in --auto-item-fire mode.\n"
+    "       --score-log-dir=DIR Set the score log output directory (default: config directory).\n"
     "       --quad-log         Save first visits to track quads as CSV.\n"
     "       --quad-log-dir=DIR Set the quad log output directory.\n"
     "       --auto-input       Generate deterministic input during multiplayer races.\n"
     "       --auto-accel       Hold acceleration during multiplayer races.\n"
+    "       --item-test[=DIR]  Every bonus box gives 1 bowling ball (fired by hand)\n"
+    "                          and fire->launch latency is saved as CSV in DIR.\n"
+    "       --wall-test[=DIR]  Wall crash -> speed recovery time is saved as CSV in DIR.\n"
+    "       --fall-test[=DIR]  First track exit -> respawn time is saved as CSV in DIR.\n"
+    "       --banana-test[=DIR] Banana always gives a parachute, hit -> slowdown time is saved as CSV in DIR.\n"
+    "       --frame-load-log   Frame time: warmup 3 s, base 20 s, load phase, saves CSV, STK quits.\n"
+    "       --frame-load-log-dir=DIR  CSV folder (default: user config folder).\n"
+    "       --frame-load-items=N  Race: N cakes kept alive in front of the player kart (default 0: no load).\n"
+    "       --frame-load-sec=S  Length of the load phase in seconds (default 20).\n"
+    "       --frame-load-hidden  Race: the cakes behind the player kart, out of view.\n"
+    "       --frame-load-distance=D  Race: first cake row D m from the kart (default 8, hidden 25).\n"
+    "       --frame-load-arena=T  Battle: Free-For-All on arena T (e.g. stadium), all karts AI.\n"
+    "       --frame-load-per-kart-gap=G  Battle: G m between neighbour cakes behind a kart (default 1.5).\n"
+    "       --frame-load-per-kart-rows=A,B,..  Battle: A cakes in the first row behind a kart, B in the next, ...\n"
+    "       --frame-load-total-cakes=N  Battle: N cakes 2 m behind the karts, spread evenly (leftovers to random karts).\n"
+    "       --frame-load-cake-fx=I  Cake explosion brightness 0..1 (default 1; lower = more see-through).\n"
+    "       --frame-load-cake-scale=S  Load cakes S times their size, model and collision shape (default 1).\n"
+    "       --frame-load-center-boxes=N  Battle: only N bonus boxes, in the arena center (items are used).\n"
     "       --unlock-all       Permanently unlock all karts and tracks for testing.\n"
     "       --no-unlock-all    Disable unlock-all (i.e. base unlocking on player achievement).\n"
     "       --xmas=n           Toggle Xmas/Christmas mode. n=0 Use current date, n=1, Always enable,\n"
@@ -1053,6 +1083,37 @@ int handleCmdLinePreliminary()
     if (CommandLine::has("--disable-addon-tracks"))
         UserConfigParams::m_disable_addon_tracks = true;
 
+    // Experimental duel mode: fixed spawn positions + infinite auto item fire
+    if (CommandLine::has("--auto-item-fire"))
+    {
+        UserConfigParams::m_auto_item_fire = true;
+        Log::info("main", "[auto-item-fire] Experimental duel mode enabled.");
+    }
+
+    if (CommandLine::has("--auto-item-avoid"))
+    {
+        UserConfigParams::m_auto_item_avoid = true;
+        Log::info("main", "[auto-item-avoid] Auto dodge enabled.");
+    }
+
+    if (CommandLine::has("--manual-item-avoid"))
+    {
+        UserConfigParams::m_manual_item_avoid = true;
+        Log::info("main", "[manual-item-avoid] Manual dodge enabled (D key / look-back button).");
+    }
+
+    if (CommandLine::has("--score-log"))
+    {
+        UserConfigParams::m_score_log = true;
+        Log::info("main", "[score-log] Logging enabled.");
+    }
+
+    if (CommandLine::has("--timing-log"))
+    {
+        UserConfigParams::m_timing_log = true;
+        Log::info("main", "[timing-log] Logging enabled.");
+    }
+
     return 0;
 }   // handleCmdLinePreliminary
 
@@ -1322,6 +1383,27 @@ int handleCmdLine(bool has_server_config, bool has_parent_process,
 			STKHost::setRTTLogDirectory(rtt_log_directory);
     }
 
+    if (CommandLine::has("--traffic-log"))
+    {
+        STKHost::setTrafficLogEnabled(true);
+        std::string traffic_log_directory;
+        if (CommandLine::has("--traffic-log-dir", &traffic_log_directory))
+            STKHost::setTrafficLogDirectory(traffic_log_directory);
+    }
+
+    if (CommandLine::has("--discrepancy-log"))
+    {
+        STKHost::setDiscrepancyLogEnabled(true);
+        std::string discrepancy_log_directory;
+        if (CommandLine::has("--discrepancy-log-dir", &discrepancy_log_directory))
+            STKHost::setDiscrepancyLogDirectory(discrepancy_log_directory);
+    }
+
+    if (CommandLine::has("--auto-drive"))
+    {
+        STKHost::setAutoDriveEnabled(true);
+    }
+
     if (CommandLine::has("--profile-log"))
     {
         profiler.setProfileLogEnabled(true);
@@ -1329,6 +1411,18 @@ int handleCmdLine(bool has_server_config, bool has_parent_process,
         if (CommandLine::has("--profile-log-dir", &profile_log_directory))
         {
             profiler.setProfileLogDirectory(profile_log_directory);
+        }
+    }
+
+    // --score-log 는 handleCmdLinePreliminary() 에서 이미 처리됨 (인자가 지워짐)
+    if (UserConfigParams::m_score_log)
+    {
+        std::string score_log_directory;
+        if (CommandLine::has("--score-log-dir", &score_log_directory) &&
+            !ExperimentLogger::get()->setLogDirectory(score_log_directory))
+        {
+            Log::warn("main", "Cannot use score log directory '%s'; using the config directory.",
+                score_log_directory.c_str());
         }
     }
 
@@ -1345,6 +1439,9 @@ int handleCmdLine(bool has_server_config, bool has_parent_process,
 
     if (CommandLine::has("--auto-accel"))
         input_manager->setAutoAccelEnabled(true);
+
+    readLatencyTestFlags();   // [latency tests]
+    FrameLoadLogger::readCommandLine();   // [frame-load]
 
     if (CommandLine::has("--fixed-kart", &s))
         ServerConfig::m_fixed_kart = s;
@@ -1758,6 +1855,7 @@ int handleCmdLine(bool has_server_config, bool has_parent_process,
         UserConfigParams::m_no_start_screen = true;
         UserConfigParams::m_race_now = true;
     }   // --race-now
+    if (FrameLoadLogger::isActive()) FrameLoadLogger::setupArena();   // [frame-load]
 
     if(CommandLine::has( "--use-keyboard",&n)) {
         UserConfigParams::m_default_keyboard = n;

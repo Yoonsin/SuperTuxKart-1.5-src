@@ -29,6 +29,7 @@
 #include "audio/sfx_base.hpp"
 #include "achievements/achievements_status.hpp"
 #include "config/player_manager.hpp"
+#include "config/user_config.hpp"
 #include "graphics/explosion.hpp"
 #include "graphics/irr_driver.hpp"
 #include "graphics/material.hpp"
@@ -38,6 +39,7 @@
 #include "items/projectile_manager.hpp"
 #include "karts/abstract_kart.hpp"
 #include "karts/cannon_animation.hpp"
+#include "network/stk_host.hpp"
 #include "karts/controller/controller.hpp"
 #include "karts/explosion_animation.hpp"
 #include "modes/linear_world.hpp"
@@ -48,6 +50,7 @@
 #include "physics/physics.hpp"
 #include "tracks/track.hpp"
 #include "utils/constants.hpp"
+#include "utils/experiment_logger.hpp"
 #include "utils/string_utils.hpp"
 #include "utils/vs.hpp"
 
@@ -84,6 +87,7 @@ Flyable::Flyable(AbstractKart *kart, PowerupManager::PowerupType type,
     m_owner_has_temporary_immunity = true;
     m_do_terrain_info              = true;
     m_deleted_once                 = false;
+    m_scored                       = false;
     m_max_lifespan                 = -1;
     m_compressed_gravity_vector    = 0;
     // It will be reset for each state restore
@@ -593,15 +597,36 @@ void Flyable::explode(AbstractKart *kart_hit, PhysicalObject *object,
         // Handle the actual explosion. The kart that fired a flyable will
         // only be affected if it's a direct hit. This allows karts to use
         // rockets on short distance.
-        if( (m_owner!=kart || m_owner==kart_hit) && !kart->getKartAnimation())
+        if ((m_owner != kart || m_owner == kart_hit) && !kart->getKartAnimation())
         {
             // The explosion animation will register itself with the kart
             // and will free it later.
-            ExplosionAnimation::create(kart, getXYZ(), kart==kart_hit);
+            ExplosionAnimation::create(kart, getXYZ(), kart == kart_hit);
+
             if (kart == kart_hit)
             {
-                world->kartHit(kart->getWorldKartId(),
+                const bool scored = world->kartHit(kart->getWorldKartId(),
                     m_owner->getWorldKartId());
+
+                // [score-log] 볼링공으로 상대 카트에게 득점했을 때 HIT 기록
+                if (scored && !m_scored && m_type == PowerupManager::POWERUP_BOWLING &&
+                    kart != m_owner && ExperimentLogger::shouldLogShot())
+                {
+                    m_scored = true;
+                    ExperimentLogger::get()->logShot(m_created_ticks,
+                        m_owner->getWorldKartId(), kart->getWorldKartId());
+                }
+
+                if (STKHost::isDiscrepancyLoggingEnabled() && STKHost::existHost() &&
+                    RewindManager::get() && !RewindManager::get()->isRewinding())
+                {
+                    STKHost::get()->recordEventDiscrepancy(
+                        "FLYABLE_HIT",
+                        m_owner ? m_owner->getWorldKartId() : -1,
+                        kart->getWorldKartId(),
+                        "HIT_CONFIRMED"
+                    );
+                }
 
                 if (m_owner->getController()->canGetAchievements())
                 {
@@ -787,6 +812,7 @@ void Flyable::onFireFlyable()
     m_has_hit_something = false;
     m_has_server_state = true;
     m_deleted_once = false;
+    m_scored = false;
     m_last_deleted_ticks = -1;
     // Reset the speed each time for (re-)firing, so subclass access with same
     // initial value
