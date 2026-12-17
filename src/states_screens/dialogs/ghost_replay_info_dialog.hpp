@@ -42,6 +42,7 @@ private:
     bool  m_record_race;
     bool  m_watch_only;
     bool  m_compare_ghost;
+    bool  m_course_evaluation;
 
     unsigned int m_replay_id; // May be updated on list refreshes
 
@@ -55,6 +56,7 @@ private:
     GUIEngine::CheckBoxWidget*    m_record_widget;
     GUIEngine::CheckBoxWidget*    m_watch_widget;
     GUIEngine::CheckBoxWidget*    m_compare_widget;
+    GUIEngine::CheckBoxWidget*    m_course_evaluation_widget;
 
     GUIEngine::ListWidget*        m_replay_info_widget;
     GUIEngine::IconButtonWidget*  m_track_screenshot_widget;
