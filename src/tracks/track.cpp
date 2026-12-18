@@ -79,6 +79,7 @@
 #include "tracks/track_manager.hpp"
 #include "tracks/track_object_manager.hpp"
 #include "utils/constants.hpp"
+#include "utils/frame_load_test.hpp"
 #include "utils/log.hpp"
 #include "mini_glm.hpp"
 #include "utils/string_utils.hpp"
@@ -2343,10 +2344,8 @@ void Track::loadTrackModel(bool reverse_track, unsigned int mode_id)
 
     freeCachedMeshVertexBuffer();
 
-    const bool arena_random_item_created =
-        m_item_manager->randomItemsForArena(m_start_transforms);
-
-    if (!arena_random_item_created)
+    if (!FrameLoadLogger::skipArenaItems() &&
+        !m_item_manager->randomItemsForArena(m_start_transforms))
     {
         for (unsigned int i=0; i<root->getNumNodes(); i++)
         {

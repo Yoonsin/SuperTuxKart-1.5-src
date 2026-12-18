@@ -14,11 +14,11 @@ class Vec3;
 std::string testTimeStamp();
 
 /** Writes one CSV file and logs whether that succeeded. */
-void writeCsvFile(const std::string& path, const char* header,
+bool writeCsvFile(const std::string& path, const char* header,
                   const std::string& rows);
 
 /** Saves <prefix>_<track>_<time>.csv in dir (default: user config folder). */
-void writeTestCsv(const char* prefix, const std::string& dir,
+bool writeTestCsv(const char* prefix, const std::string& dir,
                   const char* header, const std::string& rows);
 
 /** Enables each test given as --xxx-test or --xxx-test=DIR on the command line. */

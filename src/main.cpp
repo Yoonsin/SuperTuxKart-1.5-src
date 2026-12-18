@@ -650,16 +650,19 @@ void cmdLineHelp()
     "       --wall-test[=DIR]  Wall crash -> speed recovery time is saved as CSV in DIR.\n"
     "       --fall-test[=DIR]  First track exit -> respawn time is saved as CSV in DIR.\n"
     "       --banana-test[=DIR] Banana always gives a parachute, hit -> slowdown time is saved as CSV in DIR.\n"
-    "       --frame-load-log   Frame time: warmup 3 s, base 20 s, load phase, saves CSV, STK quits.\n"
+    "       --frame-load-log   Frame times from CPU markers: warmup 3 s, base 20 s, load, CSV.\n"
     "       --frame-load-log-dir=DIR  CSV folder (default: user config folder).\n"
+    "       --frame-load-runs=N  Runs per cake count (default 1).\n"
     "       --frame-load-items=N  Race: N cakes kept alive in front of the player kart (default 0: no load).\n"
     "       --frame-load-sec=S  Length of the load phase in seconds (default 20).\n"
     "       --frame-load-hidden  Race: the cakes behind the player kart, out of view.\n"
     "       --frame-load-distance=D  Race: first cake row D m from the kart (default 8, hidden 25).\n"
     "       --frame-load-arena=T  Battle: Free-For-All on arena T (e.g. stadium), all karts AI.\n"
+    "       --frame-load-fixed-path  Stadium: fixed circular path for all karts.\n"
     "       --frame-load-per-kart-gap=G  Battle: G m between neighbour cakes behind a kart (default 1.5).\n"
     "       --frame-load-per-kart-rows=A,B,..  Battle: A cakes in the first row behind a kart, B in the next, ...\n"
     "       --frame-load-total-cakes=N  Battle: N cakes 2 m behind the karts, spread evenly (leftovers to random karts).\n"
+    "       --frame-load-total-cakes-list=A,B,...  Battle: run each cake count in order.\n"
     "       --frame-load-cake-fx=I  Cake explosion brightness 0..1 (default 1; lower = more see-through).\n"
     "       --frame-load-cake-scale=S  Load cakes S times their size, model and collision shape (default 1).\n"
     "       --frame-load-center-boxes=N  Battle: only N bonus boxes, in the arena center (items are used).\n"
@@ -1441,7 +1444,7 @@ int handleCmdLine(bool has_server_config, bool has_parent_process,
         input_manager->setAutoAccelEnabled(true);
 
     readLatencyTestFlags();   // [latency tests]
-    FrameLoadLogger::readCommandLine();   // [frame-load]
+    if (!FrameLoadLogger::readCommandLine()) return 0;
 
     if (CommandLine::has("--fixed-kart", &s))
         ServerConfig::m_fixed_kart = s;
@@ -2581,6 +2584,8 @@ int main(int argc, char *argv[])
         //handleCmdLine() needs InitTuxkart() so it can't be called first
         if (!handleCmdLine(!server_config.empty(), has_parent_process, replay_file))
             exit(0);
+        if (GUIEngine::isNoGraphics() && FrameLoadLogger::isActive())
+            profiler.init();
 
 #ifndef SERVER_ONLY
         if (!GUIEngine::isNoGraphics())

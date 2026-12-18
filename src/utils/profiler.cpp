@@ -337,6 +337,17 @@ void Profiler::synchronizeFrame()
     m_lock.unlock();
 }   // synchronizeFrame
 
+// Read on the main thread after closing its markers and before frame sync.
+double Profiler::getMainThreadMarkerMilliseconds(const char* name) const
+{
+    assert(g_thread_id == 0);
+    const auto& events = m_all_threads_data[0].m_all_event_data;
+    const auto event = events.find(name);
+    if (event == events.end()) return 0.0;
+    const double milliseconds = event->second.getMarker(m_current_frame).getDuration();
+    return int(milliseconds * 1000) / 1000.0;
+}
+
 //-----------------------------------------------------------------------------
 /// Draw the markers
 void Profiler::draw()

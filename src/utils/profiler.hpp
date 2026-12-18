@@ -345,6 +345,7 @@ public:
     void     activate();
     void     desactivate();
     void     synchronizeFrame();
+    double   getMainThreadMarkerMilliseconds(const char* name) const;
     void     draw();
     void     onClick(const core::vector2di& mouse_pos);
     void     computeStableFPS();

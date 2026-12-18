@@ -14,9 +14,6 @@ class Flyable;
 
 class FrameLoadLogger
 {
-public:
-    enum Section { S_UPDATE, S_GRAPHICS, S_RENDER, S_KARTS, S_PROJECTILES,
-                   S_PHYSICS, S_COUNT };
 private:
     struct Data;
     static Data m_data;
@@ -24,7 +21,8 @@ private:
 
     static bool isLoadPhase();
     static void startLogging();
-    static void stopLogging();
+    static bool stopLogging();
+    static void setupFixedPath();
     static void updateLoadCakes();
     static void spawnCake(int kart, int now);
     static void placeCakes();
@@ -34,16 +32,17 @@ private:
     static void updateVisibility();
     static void placeCenterBoxes();
 public:
-    static void readCommandLine();
+    static bool readCommandLine();
     static void setupArena();
     static bool isActive() { return m_enabled; }
+    static bool skipArenaItems();
     static bool ignoreProjectileHits(const Flyable* flyable);
     static float cakeExplosionIntensity();
     static void onFrameStart();
-    static void begin(Section section);
-    static void end(Section section);
+    static void onFrameEnd();
     static void onTick();
     static void updateLog(bool race_active);
+    static bool finishRun();
 };
 
 #endif

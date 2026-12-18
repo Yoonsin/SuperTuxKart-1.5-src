@@ -11,6 +11,7 @@
 #include "items/projectile_manager.hpp"
 #include "karts/abstract_kart.hpp"
 #include "karts/controller/battle_ai.hpp"
+#include "karts/controller/kart_control.hpp"
 #include "karts/controller/skidding_ai.hpp"
 #include "karts/max_speed.hpp"
 #include "main_loop.hpp"
@@ -24,9 +25,11 @@
 #include "tracks/track.hpp"
 #include "tracks/track_sector.hpp"
 #include "utils/command_line.hpp"
+#include "utils/constants.hpp"
 #include "utils/latency_tests.hpp"
 #include "utils/log.hpp"
 #include "utils/profiler.hpp"
+#include "utils/string_utils.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -50,6 +53,24 @@ static const float LANE_WIDTH = 1.5f, LAYER_GAP = 1.0f, ROW_GAP = 1.5f,
                    KART_FIRST_ROW = 2.0f;
 // Cakes checked for visibility per frame (round robin, keeps the cost low)
 static const int VISIBILITY_CHECKS_PER_FRAME = 10;
+static const Vec3 STADIUM_CENTER(-36.87f, -61.20f, 23.63f);
+static const float PATH_RADIUS = 8.0f, PATH_SPEED = 5.5f;
+
+static Vec3 stadiumPathPoint(float angle)
+{
+    return STADIUM_CENTER +
+        Vec3(PATH_RADIUS * std::sin(angle), 0, PATH_RADIUS * std::cos(angle));
+}
+
+// Keep these names in sync with the CPU profiler markers.
+enum Section { S_UPDATE, S_GRAPHICS, S_RENDER, S_KARTS, S_PROJECTILES,
+               S_PHYSICS, S_MAIN_LOOP, S_THROTTLE, S_INPUT_EVENT, S_INPUT, S_COUNT };
+static const char* const FRAME_MARKERS[S_COUNT] = {
+    "Race simulation", "Update Graphics", "IrrDriver update",
+    "World::update (Kart::upate)", "World::update (projectiles)",
+    "World::update (physics)", "Main loop", "Throttle framerate",
+    "EventHandler OnEvent", "InputManager update"
+};
 
 struct FrameLoadLogger::Data
 {
@@ -71,16 +92,20 @@ struct FrameLoadLogger::Data
     int              m_item_count = 0, m_total_cakes = 0, m_center_boxes = 0;
     float            m_load_sec = PHASE_SEC, m_distance = -1.0f, m_cake_fx = 1.0f,
                      m_cake_scale = 1.0f, m_kart_gap = -1.0f;
-    bool             m_hidden = false;
+    bool             m_hidden = false, m_arena = false, m_fixed_path = false,
+                     m_quick_start = false;
+    int              m_runs = 1, m_run = 1;
+    std::vector<int> m_cake_counts;
+    size_t           m_condition = 0;
     std::vector<int> m_kart_rows;
     // Battle: karts (random, chosen at the start) that get a leftover cake
     std::vector<bool> m_extra_cake;
     // State
-    bool             m_done = false, m_row_pending = false;
+    bool             m_done = false, m_row_pending = false,
+                     m_run_finished = false, m_owns_profiler = false;
     int              m_race_ticks = 0, m_ticks_in_frame = 0, m_cakes_spawned = 0,
                      m_visibility_next = 0;
-    double           m_overhead_ms = 0.0, m_frame_start_ms = 0.0,
-                     m_section_start_ms[S_COUNT], m_section_sum_ms[S_COUNT];
+    double           m_overhead_ms = 0.0, m_frame_start_ms = 0.0;
     Row              m_row;
     std::vector<Row> m_rows;
     std::vector<LoadCake> m_load_cakes;
@@ -112,22 +137,82 @@ public:
     virtual bool isLocalPlayerController() const OVERRIDE { return true; }
 };
 
-void FrameLoadLogger::readCommandLine()
+class StadiumPathAI : public BattleAI
 {
-    if (!CommandLine::has("--frame-load-log")) return;
+    const bool m_local_player;
+    const float m_start_angle;
+    const int m_start_tick;
+
+public:
+    StadiumPathAI(AbstractKart* kart, bool local_player, float angle, int tick)
+        : BattleAI(kart), m_local_player(local_player), m_start_angle(angle),
+          m_start_tick(tick) {}
+
+    bool isPlayerController() const OVERRIDE { return m_local_player; }
+    bool isLocalPlayerController() const OVERRIDE { return m_local_player; }
+
+    void update(int ticks) OVERRIDE
+    {
+        const Vec3 offset = m_kart->getXYZ() - STADIUM_CENTER;
+        const float angle = std::atan2(offset.getX(), offset.getZ());
+        const int elapsed_ticks = World::getWorld()->getTicksSinceStart() - m_start_tick;
+        const float target_angle = m_start_angle +
+            stk_config->ticks2Time(elapsed_ticks) * PATH_SPEED / PATH_RADIUS;
+        const float spacing_error = PATH_RADIUS *
+            std::remainder(target_angle - angle, 2.0f * M_PI);
+        const float target_speed = PATH_SPEED +
+            std::max(-2.0f, std::min(2.0f, spacing_error));
+        const float speed_error = target_speed - m_kart->getSpeed();
+
+        setSteering(0.5f * steerToPoint(stadiumPathPoint(angle + 0.4f)),
+                    stk_config->ticks2Time(ticks));
+        m_controls->setSkidControl(KartControl::SC_NONE);
+        m_controls->setAccel(std::max(0.0f, std::min(1.0f, speed_error * 0.5f)));
+        m_controls->setBrake(speed_error < -0.5f);
+    }
+};
+
+bool FrameLoadLogger::readCommandLine()
+{
+    if (!CommandLine::has("--frame-load-log")) return true;
     m_enabled = true;
     Data& d = m_data;
     CommandLine::has("--frame-load-log-dir", &d.m_log_dir);
     CommandLine::has("--frame-load-sec", &d.m_load_sec);
     if (d.m_load_sec <= 0.0f) d.m_load_sec = PHASE_SEC;
+    CommandLine::has("--frame-load-runs", &d.m_runs);
+    d.m_runs = std::max(1, d.m_runs);
     // Race
     CommandLine::has("--frame-load-items", &d.m_item_count);
     CommandLine::has("--frame-load-distance", &d.m_distance);
     d.m_hidden = CommandLine::has("--frame-load-hidden");
     // Battle
     CommandLine::has("--frame-load-total-cakes", &d.m_total_cakes);
+    std::string cake_counts;
+    if (CommandLine::has("--frame-load-total-cakes-list", &cake_counts))
+    {
+        if (cake_counts.empty() || cake_counts.back() == ',')
+        {
+            Log::error("FrameLoad", "Expected a comma-separated list of positive cake counts.");
+            return false;
+        }
+        for (const std::string& entry : StringUtils::split(cake_counts, ','))
+        {
+            std::istringstream value(entry);
+            int count = 0;
+            char trailing;
+            if (!(value >> count) || count <= 0 || value >> trailing)
+            {
+                Log::error("FrameLoad", "Invalid cake count '%s'.", entry.c_str());
+                return false;
+            }
+            d.m_cake_counts.push_back(count);
+        }
+        d.m_total_cakes = d.m_cake_counts.front();
+    }
     CommandLine::has("--frame-load-per-kart-gap", &d.m_kart_gap);
     CommandLine::has("--frame-load-center-boxes", &d.m_center_boxes);
+    d.m_fixed_path = CommandLine::has("--frame-load-fixed-path");
     std::string rows;
     if (CommandLine::has("--frame-load-per-kart-rows", &rows))
     {
@@ -148,19 +233,34 @@ void FrameLoadLogger::readCommandLine()
     if (d.m_total_cakes > 0) d.m_item_count = d.m_total_cakes;
     // Without center boxes nobody collects items (the load is only the cakes)
     if (d.m_center_boxes == 0) ItemManager::disableItemCollection();
+    return true;
 }
 
 // --frame-load-arena=T: Free-For-All on arena T. Called after main.cpp has read
 // --track / --numkarts, which would switch an arena to 3 strikes.
 void FrameLoadLogger::setupArena()
 {
+    m_data.m_quick_start = UserConfigParams::m_race_now;
     std::string arena;
-    if (!CommandLine::has("--frame-load-arena", &arena)) return;
+    m_data.m_arena = CommandLine::has("--frame-load-arena", &arena);
+    if (m_data.m_fixed_path && arena != "stadium")
+    {
+        Log::warn("FrameLoad", "--frame-load-fixed-path requires --frame-load-arena=stadium");
+        m_data.m_fixed_path = false;
+    }
+    if (!m_data.m_arena) return;
+    if (m_data.m_fixed_path && m_data.m_kart_rows.empty())
+        m_data.m_kart_rows.assign(5, 5);
     RaceManager* race_manager = RaceManager::get();
     race_manager->setTrack(arena);
     race_manager->setMinorMode(RaceManager::MINOR_MODE_FREE_FOR_ALL);
     race_manager->setHitCaptureTime(0, 0.0f);   // no limit: the test ends the race
     UserConfigParams::m_random_arena_item = false;
+}
+
+bool FrameLoadLogger::skipArenaItems()
+{
+    return m_enabled && m_data.m_arena && m_data.m_center_boxes == 0;
 }
 
 bool FrameLoadLogger::isLoadPhase()
@@ -182,18 +282,15 @@ void FrameLoadLogger::onFrameStart()
     m_data.m_frame_start_ms = now_ms;
     m_data.m_ticks_in_frame = 0;
     m_data.m_overhead_ms = 0.0;
-    std::fill(m_data.m_section_sum_ms, m_data.m_section_sum_ms + S_COUNT, 0.0);
 }
 
-void FrameLoadLogger::begin(Section section)
+void FrameLoadLogger::onFrameEnd()
 {
-    m_data.m_section_start_ms[section] = getTimeMilliseconds();
-}
-
-void FrameLoadLogger::end(Section section)
-{
-    m_data.m_section_sum_ms[section] +=
-        getTimeMilliseconds() - m_data.m_section_start_ms[section];
+    if (!m_data.m_row_pending) return;
+    for (int i = 0; i < S_COUNT; i++)
+        m_data.m_row.section_ms[i] = profiler.getMainThreadMarkerMilliseconds(FRAME_MARKERS[i]);
+    if (m_data.m_row.section_ms[S_MAIN_LOOP] <= 0.0)
+        m_data.m_row_pending = false;
 }
 
 void FrameLoadLogger::onTick()
@@ -205,8 +302,7 @@ void FrameLoadLogger::onTick()
     if (m_data.m_race_ticks >=
         stk_config->time2Ticks(WARMUP_SEC + PHASE_SEC + m_data.m_load_sec))
     {
-        stopLogging();
-        main_loop->requestAbort();
+        m_data.m_run_finished = true;
         return;
     }
     if (isLoadPhase()) updateLoadCakes();
@@ -220,8 +316,12 @@ void FrameLoadLogger::updateLog(bool race_active)
         if (race_active && !m_data.m_done) startLogging();
         return;
     }
-    if (!race_active) return stopLogging();
-    if (!World::getWorld()->isActiveRacePhase()) return;
+    if (!race_active)
+    {
+        stopLogging();
+        return;
+    }
+    if (m_data.m_run_finished || !World::getWorld()->isActiveRacePhase()) return;
 
     updateVisibility();
     Data::Row& row = m_data.m_row;
@@ -237,8 +337,6 @@ void FrameLoadLogger::updateLog(bool race_active)
         if (load.visible) row.visible_projectiles++;
     }
     row.overhead_ms = m_data.m_overhead_ms;
-    std::copy(m_data.m_section_sum_ms, m_data.m_section_sum_ms + S_COUNT,
-              row.section_ms);
     m_data.m_row_pending = true;
 }
 
@@ -246,35 +344,68 @@ void FrameLoadLogger::startLogging()
 {
     m_logging = true;
     m_data.m_rows.reserve(16384);   // no realloc while measuring
+    m_data.m_owns_profiler = !UserConfigParams::m_profiler_enabled;
+    if (m_data.m_owns_profiler)
+    {
+        profiler.setDrawing(false);
+        profiler.activate();
+    }
     const int karts = (int)World::getWorld()->getNumKarts();
     if (m_data.m_total_cakes > 0 && karts > 0)
     {
         // The leftover (total % karts) cakes go to random karts, one each
         std::vector<int> ids(karts);
         std::iota(ids.begin(), ids.end(), 0);
-        std::shuffle(ids.begin(), ids.end(), std::mt19937(std::random_device()()));
+        const int extra = m_data.m_total_cakes % karts;
+        if (extra > 0)
+            std::shuffle(ids.begin(), ids.end(), std::mt19937(std::random_device()()));
         m_data.m_extra_cake.assign(karts, false);
         std::string list;
-        for (int i = 0; i < m_data.m_total_cakes % karts; i++)
+        for (int i = 0; i < extra; i++)
         {
             m_data.m_extra_cake[ids[i]] = true;
             list += " " + std::to_string(ids[i]);
         }
-        Log::info("FrameLoad", "%d cakes: %d per kart, +1 for karts:%s",
-                  m_data.m_total_cakes, m_data.m_total_cakes / karts, list.c_str());
+        Log::info("FrameLoad", "Round %d/%d: %d cakes, %d per kart, +1 for karts:%s",
+                  m_data.m_run, m_data.m_runs, m_data.m_total_cakes,
+                  m_data.m_total_cakes / karts, list.c_str());
     }
     if (m_data.m_center_boxes > 0) placeCenterBoxes();
+    if (m_data.m_fixed_path) return setupFixedPath();
+
     AbstractKart* kart = World::getWorld()->getLocalPlayerKart(0);
+    if (!kart) return;
     if (RaceManager::get()->isBattleMode())
         kart->setController(new FrameLoadBattleAI(kart));
     else
         kart->setController(new FrameLoadAI(kart));
 }
 
-void FrameLoadLogger::stopLogging()
+void FrameLoadLogger::setupFixedPath()
+{
+    World* world = World::getWorld();
+    AbstractKart* player = world->getLocalPlayerKart(0);
+    const unsigned int karts = world->getNumKarts();
+    for (unsigned int i = 0; i < karts; i++)
+    {
+        AbstractKart* kart = world->getKart(i);
+        const float angle = 2.0f * M_PI * i / karts;
+        const btQuaternion heading(Vec3(0, 1, 0), angle + NINETY_DEGREE_RAD);
+        world->moveKartTo(kart, btTransform(heading, stadiumPathPoint(angle)));
+        kart->setController(new StadiumPathAI(kart, kart == player, angle,
+                                              world->getTicksSinceStart()));
+    }
+}
+
+bool FrameLoadLogger::stopLogging()
 {
     m_logging = m_data.m_row_pending = false;
     m_data.m_done = true;
+    if (m_data.m_owns_profiler)
+    {
+        UserConfigParams::m_profiler_enabled = false;
+        profiler.setDrawing(true);
+    }
     const int karts = RaceManager::get()->getNumberOfKarts();
     std::ostringstream rows;
     rows << std::fixed << std::setprecision(3);
@@ -285,12 +416,59 @@ void FrameLoadLogger::stopLogging()
              << r.section_ms[S_GRAPHICS] << "," << r.section_ms[S_RENDER] << ","
              << r.ticks_in_frame << "," << r.section_ms[S_PHYSICS] << ","
              << r.section_ms[S_KARTS] << "," << r.section_ms[S_PROJECTILES] << ","
-             << r.visible_projectiles << "," << r.overhead_ms << "\n";
-    writeTestCsv("frame_load", m_data.m_log_dir,
+             << r.visible_projectiles << "," << r.overhead_ms << ","
+             << m_data.m_run << "," << r.section_ms[S_MAIN_LOOP] << ","
+             << r.section_ms[S_THROTTLE] << "," << r.section_ms[S_INPUT_EVENT] << ","
+             << r.section_ms[S_INPUT] << "\n";
+    std::string prefix = "frame_load";
+    if (!m_data.m_cake_counts.empty())
+        prefix += "_cakes" + std::to_string(m_data.m_total_cakes);
+    if (m_data.m_runs > 1 || !m_data.m_cake_counts.empty())
+        prefix += "_round" + std::to_string(m_data.m_run);
+    return writeTestCsv(prefix.c_str(), m_data.m_log_dir,
                  "frame_id,phase,kart_count,item_count,active_projectiles,"
                  "frame_ms,update_ms,graphics_ms,render_ms,ticks_in_frame,"
                  "physics_ms,karts_ms,projectiles_ms,visible_projectiles,"
-                 "test_overhead_ms", rows.str());
+                 "test_overhead_ms,round_id,main_loop_ms,throttle_ms,"
+                 "event_handler_ms,input_update_ms", rows.str());
+}
+
+bool FrameLoadLogger::finishRun()
+{
+    Data& d = m_data;
+    if (!d.m_run_finished) return false;
+    d.m_run_finished = false;
+    profiler.finishProfileLog();
+    if (!stopLogging())
+    {
+        Log::error("FrameLoad", "Stopping after a failed save for round %d.", d.m_run);
+        main_loop->requestAbort();
+        return false;
+    }
+    if (d.m_run < d.m_runs)
+    {
+        d.m_run++;
+    }
+    else if (d.m_condition + 1 < d.m_cake_counts.size())
+    {
+        d.m_total_cakes = d.m_cake_counts[++d.m_condition];
+        d.m_item_count = d.m_total_cakes;
+        d.m_run = 1;
+    }
+    else
+    {
+        main_loop->requestAbort();
+        return false;
+    }
+
+    d.m_done = false;
+    d.m_race_ticks = d.m_cakes_spawned = d.m_visibility_next = 0;
+    d.m_rows.clear();
+    d.m_load_cakes.clear();
+    d.m_load_cake_set.clear();
+    UserConfigParams::m_race_now = d.m_quick_start;
+    RaceManager::get()->rerunRace();
+    return true;
 }
 
 // Keeps the load cakes alive, put back on their slots each tick so they don't

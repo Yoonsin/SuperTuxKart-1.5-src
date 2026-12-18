@@ -37,33 +37,34 @@ std::string testTimeStamp()
     return stamp;
 }
 
-void writeCsvFile(const std::string& path, const char* header,
+bool writeCsvFile(const std::string& path, const char* header,
                   const std::string& rows)
 {
     std::ofstream out(FileUtils::getPortableWritingPath(path));
     if (!out.is_open())
     {
         Log::error("LatencyTest", "Cannot open '%s'", path.c_str());
-        return;
+        return false;
     }
     out << header << "\n" << rows;
-    out.flush();
+    out.close();
     if (out.good())
         Log::info("LatencyTest", "saved '%s'", path.c_str());
     else
         Log::error("LatencyTest", "Cannot write '%s'", path.c_str());
+    return out.good();
 }
 
-void writeTestCsv(const char* prefix, const std::string& dir,
+bool writeTestCsv(const char* prefix, const std::string& dir,
                   const char* header, const std::string& rows)
 {
-    if (rows.empty()) return;
+    if (rows.empty()) return false;
     const std::string name = std::string(prefix) + "_" +
         RaceManager::get()->getTrackName() + "_" + testTimeStamp() + ".csv";
     if (!dir.empty() && !file_manager->checkAndCreateDirectoryP(dir))
         Log::error("LatencyTest", "Cannot create '%s'", dir.c_str());
-    writeCsvFile(dir.empty() ? file_manager->getUserConfigFile(name)
-                             : dir + "/" + name, header, rows);
+    return writeCsvFile(dir.empty() ? file_manager->getUserConfigFile(name)
+                                    : dir + "/" + name, header, rows);
 }
 
 template <class Test>

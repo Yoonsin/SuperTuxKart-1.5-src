@@ -571,21 +571,13 @@ void MainLoop::run()
             if (!GUIEngine::isNoGraphics())
             {
                 PROFILER_PUSH_CPU_MARKER("Update Graphics", 0, 255, 255);
-                if (FrameLoadLogger::isActive())   // [frame-load]
-                    FrameLoadLogger::begin(FrameLoadLogger::S_GRAPHICS);
                 if (World::getWorld())
                     World::getWorld()->updateGraphics(frame_duration);
-                if (FrameLoadLogger::isActive())   // [frame-load]
-                    FrameLoadLogger::end(FrameLoadLogger::S_GRAPHICS);
                 PROFILER_POP_CPU_MARKER();
 
                 // Render the previous frame, and also handle all user input.
                 PROFILER_PUSH_CPU_MARKER("IrrDriver update", 0x00, 0x00, 0x7F);
-                if (FrameLoadLogger::isActive())   // [frame-load]
-                    FrameLoadLogger::begin(FrameLoadLogger::S_RENDER);
                 irr_driver->update(frame_duration);
-                if (FrameLoadLogger::isActive())   // [frame-load]
-                    FrameLoadLogger::end(FrameLoadLogger::S_RENDER);
                 PROFILER_POP_CPU_MARKER();
 
                 PROFILER_PUSH_CPU_MARKER("InputManager update", 0x7F, 0x00, 0x00);
@@ -674,14 +666,10 @@ void MainLoop::run()
 
                 PROFILER_PUSH_CPU_MARKER("Race simulation", 0, 255, 255);
                 if (profiler.getProfileLogging()) inner_dt = getTimeMilliseconds();
-                if (FrameLoadLogger::isActive())   // [frame-load]
-                    FrameLoadLogger::begin(FrameLoadLogger::S_UPDATE);
                 if (World::getWorld())
                 {
                     updateRace(1, fast_forward);
                 }
-                if (FrameLoadLogger::isActive())   // [frame-load]
-                    FrameLoadLogger::end(FrameLoadLogger::S_UPDATE);
                 if (profiler.getProfileLogging()) inner_dt = getTimeMilliseconds() - inner_dt;
                 PROFILER_POP_CPU_MARKER();
 
@@ -816,7 +804,15 @@ void MainLoop::run()
         }
 
         PROFILER_POP_CPU_MARKER();   // MainLoop pop
+        if (FrameLoadLogger::isActive())
+            FrameLoadLogger::onFrameEnd();
         PROFILER_SYNC_FRAME();
+        if (!m_abort && !m_request_abort && FrameLoadLogger::isActive() &&
+            FrameLoadLogger::finishRun())
+        {
+            m_curr_time = std::chrono::steady_clock::now();
+            left_over_time = 0.0;
+        }
     }  // while !m_abort
 
     profiler.finishProfileLog();
