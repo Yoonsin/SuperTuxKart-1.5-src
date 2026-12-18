@@ -1,4 +1,4 @@
-﻿//
+//
 //  SuperTuxKart - a fun racing game with go-kart
 //  Copyright (C) 2006-2015 SuperTuxKart-Team
 //
@@ -1286,6 +1286,7 @@ void World::update(int ticks)
 
     if (evaluation->isEvaluatingKart(evaluation_kart))
     {
+        evaluation->syncPrestartKeys(evaluation_kart);
         m_timer += stk_config->ticks2Time(ticks);
 
         if (m_timer >= 0.1)
