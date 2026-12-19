@@ -211,6 +211,7 @@ namespace
 	std::string buildSummarySheetXml(float driving_time,
 		unsigned int wall_collision_count,
 		unsigned int fall_rescue_count,
+		unsigned int booster_count,
 		double outside_time,
 		float total_score,
 		unsigned int nitro_count,
@@ -220,7 +221,7 @@ namespace
 		os.imbue(std::locale::classic());
 		os << "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
 		   << "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">"
-		   << "<dimension ref=\"A1:G2\"/>"
+		   << "<dimension ref=\"A1:H2\"/>"
 		   << "<sheetViews><sheetView tabSelected=\"1\" workbookViewId=\"0\"/></sheetViews>"
 		   << "<sheetFormatPr defaultRowHeight=\"15\"/>"
 		   << "<sheetData>";
@@ -229,20 +230,22 @@ namespace
 		writeInlineStringCell(os, 0, 1, "driving time");
 		writeInlineStringCell(os, 1, 1, "wall collision");
 		writeInlineStringCell(os, 2, 1, "fall rescue");
-		writeInlineStringCell(os, 3, 1, "nitro count");
-		writeInlineStringCell(os, 4, 1, "drift time");
-		writeInlineStringCell(os, 5, 1, "outside time");
-		writeInlineStringCell(os, 6, 1, "total score");
+		writeInlineStringCell(os, 3, 1, "booster count");
+		writeInlineStringCell(os, 4, 1, "nitro count");
+		writeInlineStringCell(os, 5, 1, "drift time");
+		writeInlineStringCell(os, 6, 1, "outside time");
+		writeInlineStringCell(os, 7, 1, "total score");
 		os << "</row>";
 
 		os << "<row r=\"2\">";
 		writeNumberCell(os, 0, 2, formatFixed(driving_time, 3));
 		writeNumberCell(os, 1, 2, std::to_string(wall_collision_count));
 		writeNumberCell(os, 2, 2, std::to_string(fall_rescue_count));
-		writeNumberCell(os, 3, 2, std::to_string(nitro_count));
-		writeNumberCell(os, 4, 2, formatFixed(drift_time, 3));
-		writeNumberCell(os, 5, 2, formatFixed(outside_time, 3));
-		writeNumberCell(os, 6, 2, formatFixed(total_score, 3));
+		writeNumberCell(os, 3, 2, std::to_string(booster_count));
+		writeNumberCell(os, 4, 2, std::to_string(nitro_count));
+		writeNumberCell(os, 5, 2, formatFixed(drift_time, 3));
+		writeNumberCell(os, 6, 2, formatFixed(outside_time, 3));
+		writeNumberCell(os, 7, 2, formatFixed(total_score, 3));
 		os << "</row>";
 
 		os << "</sheetData></worksheet>";
@@ -257,6 +260,7 @@ namespace
 			std::string timestamp;
 			std::string drift_action;
 			std::string nitro_action;
+			std::string booster_action;
 		};
 
 		std::vector<InputLogRow> rows;
@@ -265,28 +269,34 @@ namespace
 		{
 			const std::string ts = formatFixed(ev.time, 3);
 			const std::string action_name = ev.pressed ? "press" : "release";
-			const bool is_drift = (ev.key == Evaluation::KEY_DRIFT);
 
 			if (!rows.empty() && rows.back().timestamp == ts)
 			{
-				if (is_drift && rows.back().drift_action.empty())
+				if (ev.key == Evaluation::KEY_DRIFT && rows.back().drift_action.empty())
 				{
 					rows.back().drift_action = action_name;
 					continue;
 				}
-				if (!is_drift && rows.back().nitro_action.empty())
+				if (ev.key == Evaluation::KEY_NITRO && rows.back().nitro_action.empty())
 				{
 					rows.back().nitro_action = action_name;
+					continue;
+				}
+				if (ev.key == Evaluation::KEY_BOOSTER && rows.back().booster_action.empty())
+				{
+					rows.back().booster_action = action_name;
 					continue;
 				}
 			}
 
 			InputLogRow row;
 			row.timestamp = ts;
-			if (is_drift)
+			if (ev.key == Evaluation::KEY_DRIFT)
 				row.drift_action = action_name;
-			else
+			else if (ev.key == Evaluation::KEY_NITRO)
 				row.nitro_action = action_name;
+			else if (ev.key == Evaluation::KEY_BOOSTER)
+				row.booster_action = action_name;
 			rows.push_back(row);
 		}
 
@@ -295,7 +305,7 @@ namespace
 		os.imbue(std::locale::classic());
 		os << "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
 		   << "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">"
-		   << "<dimension ref=\"A1:C" << last_row << "\"/>"
+		   << "<dimension ref=\"A1:D" << last_row << "\"/>"
 		   << "<sheetViews><sheetView workbookViewId=\"0\"/></sheetViews>"
 		   << "<sheetFormatPr defaultRowHeight=\"15\"/>"
 		   << "<sheetData>";
@@ -304,6 +314,7 @@ namespace
 		writeInlineStringCell(os, 0, 1, "timestamp");
 		writeInlineStringCell(os, 1, 1, "drift action");
 		writeInlineStringCell(os, 2, 1, "nitro action");
+		writeInlineStringCell(os, 3, 1, "booster action");
 		os << "</row>";
 
 		for (size_t i = 0; i < rows.size(); ++i)
@@ -317,6 +328,8 @@ namespace
 				writeInlineStringCell(os, 1, row_num, r.drift_action);
 			if (!r.nitro_action.empty())
 				writeInlineStringCell(os, 2, row_num, r.nitro_action);
+			if (!r.booster_action.empty())
+				writeInlineStringCell(os, 3, row_num, r.booster_action);
 			os << "</row>";
 		}
 
@@ -327,6 +340,7 @@ namespace
 	std::string buildEvaluationXlsx(float driving_time,
 		unsigned int wall_collision_count,
 		unsigned int fall_rescue_count,
+		unsigned int booster_count,
 		double outside_time,
 		float total_score,
 		unsigned int nitro_count,
@@ -382,7 +396,7 @@ namespace
 
 		const std::string sheet1 = buildSummarySheetXml(
 			driving_time, wall_collision_count, fall_rescue_count,
-			outside_time, total_score, nitro_count, drift_time);
+			booster_count, outside_time, total_score, nitro_count, drift_time);
 		const std::string sheet2 = buildInputLogSheetXml(input_events);
 
 		const int dos_year = (local_time.tm_year + 1900 >= 1980)
@@ -418,6 +432,7 @@ void Evaluation::reset()
 	//savecsv용
 	m_wall_collision_count = 0;
 	m_fall_rescue_count = 0;
+	m_booster_count = 0;
 	m_nitro_count = 0;
 	m_outside_time = 0.0;
 	m_drift_time = 0.0;
@@ -527,6 +542,12 @@ void Evaluation::onWallContact(double race_time)
 void Evaluation::onFallRescue()
 {
 	++m_fall_rescue_count;
+}
+
+void Evaluation::onBoosterUsed(double race_time)
+{
+	++m_booster_count;
+	m_input_events.push_back({ race_time, KEY_BOOSTER, true });
 }
 
 void Evaluation::onNitroCollected(unsigned int small_equivalent_count)
@@ -780,6 +801,7 @@ void Evaluation::recordcsv(float driving_time)
 		driving_time,
 		m_wall_collision_count,
 		m_fall_rescue_count,
+		m_booster_count,
 		m_outside_time,
 		m_current_score,
 		m_nitro_count,

@@ -24,7 +24,8 @@ public:
 	enum KeyType
 	{
 		KEY_DRIFT = 0,
-		KEY_NITRO = 1
+		KEY_NITRO = 1,
+		KEY_BOOSTER = 2
 	};
 
 	struct InputLogEvent
@@ -41,6 +42,7 @@ private:
 	int m_st_index;
 	unsigned int m_wall_collision_count = 0;
 	unsigned int m_fall_rescue_count = 0;
+	unsigned int m_booster_count = 0;
 	unsigned int m_nitro_count = 0;
 	double m_outside_time = 0.0;
 	double m_drift_time = 0.0;
@@ -82,6 +84,7 @@ public:
 
 	void onWallContact(double race_time);
 	void onFallRescue();
+	void onBoosterUsed(double race_time);
 	void onNitroCollected(unsigned int small_equivalent_count);
 	void onDriftTick(double dt);
 	void onKeyAction(const AbstractKart* kart, KeyType key, bool pressed);
