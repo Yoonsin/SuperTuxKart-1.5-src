@@ -1,4 +1,4 @@
-﻿//
+//
 //  SuperTuxKart - a fun racing game with go-kart
 //  Copyright (C) 2004-2016 Steve Baker <sjbaker1@airmail.net>
 //  Copyright (C) 2006-2016 SuperTuxKart-Team, Joerg Henrichs, Steve Baker
@@ -1167,9 +1167,24 @@ void Kart::collectedItem(ItemState *item_state)
         break;
     case Item::ITEM_NITRO_SMALL:
         m_collected_energy += m_kart_properties->getNitroSmallContainer();
+        if (!RewindManager::get()->isRewinding() &&
+            Evaluation::get()->isRecordingKart(this))
+        {
+            Evaluation::get()->onNitroCollected(1);
+        }
         break;
     case Item::ITEM_NITRO_BIG:
         m_collected_energy += m_kart_properties->getNitroBigContainer();
+        if (!RewindManager::get()->isRewinding() &&
+            Evaluation::get()->isRecordingKart(this))
+        {
+            const float small_val = m_kart_properties->getNitroSmallContainer();
+            const float big_val = m_kart_properties->getNitroBigContainer();
+            const unsigned int small_equiv = (small_val > 0.0f)
+                ? static_cast<unsigned int>(std::max(1L, std::lround(big_val / small_val)))
+                : 3u;
+            Evaluation::get()->onNitroCollected(small_equiv);
+        }
         break;
     case Item::ITEM_BONUS_BOX  :
         {

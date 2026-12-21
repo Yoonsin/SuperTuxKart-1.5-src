@@ -80,7 +80,7 @@
 
 STKHost *STKHost::m_stk_host[PT_COUNT];
 bool     STKHost::m_enable_console = false;
-bool     STKHost::m_rtt_log_enabled = false;
+bool     STKHost::m_rtt_log_enabled = true;
 std::string  STKHost::m_rtt_log_directory = "";
 bool     STKHost::m_traffic_log_enabled = false;
 std::string  STKHost::m_traffic_log_directory = "";

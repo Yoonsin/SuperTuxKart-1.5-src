@@ -23,6 +23,8 @@
 #endif
 #include "achievements/achievements_status.hpp"
 #include "config/player_manager.hpp"
+#include "config/stk_config.hpp"
+#include "evaluation/evaluation.hpp"
 #include "karts/kart.hpp"
 #include "karts/kart_gfx.hpp"
 #include "karts/kart_properties.hpp"
@@ -523,6 +525,11 @@ void Skidding::update(int ticks, bool is_on_ground,
                 m_kart->getMaxSteerAngle(m_kart->getSpeed()));
 #endif
             m_skid_time += ticks;
+            if (!RewindManager::get()->isRewinding() &&
+                Evaluation::get()->isRecordingKart(m_kart))
+            {
+                Evaluation::get()->onDriftTick(stk_config->ticks2Time(ticks));
+            }
             float bonus_time, bonus_speed, bonus_force;
             unsigned int level = getSkidBonus(&bonus_time, &bonus_speed,
                                               &bonus_force);

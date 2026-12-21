@@ -1,4 +1,4 @@
-﻿//
+//
 //  SuperTuxKart - a fun racing game with go-kart
 //  Copyright (C) 2006-2015 SuperTuxKart-Team
 //
@@ -1243,6 +1243,8 @@ void World::update(int ticks)
     PROFILER_POP_CPU_MARKER();
 
     PROFILER_PUSH_CPU_MARKER("World::update (Kart::upate)", 0x40, 0x7F, 0x00);
+    if (FrameLoadLogger::isActive())   // [frame-load]
+        FrameLoadLogger::begin(FrameLoadLogger::S_KARTS);
 
     // Update all the karts. This in turn will also update the controller,
     // which causes all AI steering commands set. So in the following
@@ -1258,15 +1260,25 @@ void World::update(int ticks)
         if (isStartPhase())
             m_karts[i]->makeKartRest();
     }
+    if (FrameLoadLogger::isActive())   // [frame-load]
+        FrameLoadLogger::end(FrameLoadLogger::S_KARTS);
     PROFILER_POP_CPU_MARKER();
     if (RaceManager::get()->isRecordingRace()) ReplayRecorder::get()->update(ticks);
 
     PROFILER_PUSH_CPU_MARKER("World::update (projectiles)", 0xa0, 0x7F, 0x00);
+    if (FrameLoadLogger::isActive())   // [frame-load]
+        FrameLoadLogger::begin(FrameLoadLogger::S_PROJECTILES);
     ProjectileManager::get()->update(ticks);
+    if (FrameLoadLogger::isActive())   // [frame-load]
+        FrameLoadLogger::end(FrameLoadLogger::S_PROJECTILES);
     PROFILER_POP_CPU_MARKER();
 
     PROFILER_PUSH_CPU_MARKER("World::update (physics)", 0xa0, 0x7F, 0x00);
+    if (FrameLoadLogger::isActive())   // [frame-load]
+        FrameLoadLogger::begin(FrameLoadLogger::S_PHYSICS);
     Physics::get()->update(ticks);
+    if (FrameLoadLogger::isActive())   // [frame-load]
+        FrameLoadLogger::end(FrameLoadLogger::S_PHYSICS);
     PROFILER_POP_CPU_MARKER();
     Evaluation* evaluation = Evaluation::get();
     //최근 수정
@@ -1274,6 +1286,7 @@ void World::update(int ticks)
 
     if (evaluation->isEvaluatingKart(evaluation_kart))
     {
+        evaluation->syncPrestartKeys(evaluation_kart);
         m_timer += stk_config->ticks2Time(ticks);
 
         if (m_timer >= 0.1)

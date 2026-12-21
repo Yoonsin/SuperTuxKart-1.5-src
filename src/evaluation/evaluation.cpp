@@ -1,5 +1,6 @@
-﻿#include "evaluation.hpp"
+#include "evaluation.hpp"
 #include <cstdio>
+#include <cstdint>
 #include <ctime>
 #include <iomanip>
 #include <locale>
@@ -33,6 +34,395 @@
 #include "utils/file_utils.hpp"
 #include "karts/controller/ghost_controller.hpp"
 
+namespace
+{
+	struct ZipEntry
+	{
+		std::string name;
+		std::string data;
+	};
+
+	uint32_t crc32Buffer(const void* data, size_t size)
+	{
+		static uint32_t table[256];
+		static bool initialized = false;
+		if (!initialized)
+		{
+			for (uint32_t i = 0; i < 256; ++i)
+			{
+				uint32_t c = i;
+				for (int j = 0; j < 8; ++j)
+				{
+					c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+				}
+				table[i] = c;
+			}
+			initialized = true;
+		}
+
+		const uint8_t* bytes = static_cast<const uint8_t*>(data);
+		uint32_t crc = 0xFFFFFFFFu;
+		for (size_t i = 0; i < size; ++i)
+		{
+			crc = table[(crc ^ bytes[i]) & 0xFFu] ^ (crc >> 8);
+		}
+		return crc ^ 0xFFFFFFFFu;
+	}
+
+	void appendU16(std::string& out, uint16_t v)
+	{
+		out.push_back(static_cast<char>(v & 0xFFu));
+		out.push_back(static_cast<char>((v >> 8) & 0xFFu));
+	}
+
+	void appendU32(std::string& out, uint32_t v)
+	{
+		out.push_back(static_cast<char>(v & 0xFFu));
+		out.push_back(static_cast<char>((v >> 8) & 0xFFu));
+		out.push_back(static_cast<char>((v >> 16) & 0xFFu));
+		out.push_back(static_cast<char>((v >> 24) & 0xFFu));
+	}
+
+	std::string buildZipArchive(const std::vector<ZipEntry>& entries,
+		uint16_t dos_time, uint16_t dos_date)
+	{
+		std::string archive;
+		std::string central_dir;
+		std::vector<uint32_t> offsets;
+		offsets.reserve(entries.size());
+
+		for (const ZipEntry& entry : entries)
+		{
+			const uint32_t offset = static_cast<uint32_t>(archive.size());
+			offsets.push_back(offset);
+
+			const uint32_t crc = crc32Buffer(entry.data.data(), entry.data.size());
+			const uint32_t data_size = static_cast<uint32_t>(entry.data.size());
+			const uint16_t name_len = static_cast<uint16_t>(entry.name.size());
+
+			// Local file header
+			appendU32(archive, 0x04034B50u);
+			appendU16(archive, 20u);       // version needed to extract (2.0)
+			appendU16(archive, 0u);        // general purpose bit flag
+			appendU16(archive, 0u);        // compression method: STORE
+			appendU16(archive, dos_time);
+			appendU16(archive, dos_date);
+			appendU32(archive, crc);
+			appendU32(archive, data_size);
+			appendU32(archive, data_size);
+			appendU16(archive, name_len);
+			appendU16(archive, 0u);        // extra field length
+			archive.append(entry.name);
+			archive.append(entry.data);
+
+			// Central directory header
+			appendU32(central_dir, 0x02014B50u);
+			appendU16(central_dir, 20u);   // version made by
+			appendU16(central_dir, 20u);   // version needed to extract
+			appendU16(central_dir, 0u);    // general purpose bit flag
+			appendU16(central_dir, 0u);    // compression method: STORE
+			appendU16(central_dir, dos_time);
+			appendU16(central_dir, dos_date);
+			appendU32(central_dir, crc);
+			appendU32(central_dir, data_size);
+			appendU32(central_dir, data_size);
+			appendU16(central_dir, name_len);
+			appendU16(central_dir, 0u);    // extra field length
+			appendU16(central_dir, 0u);    // file comment length
+			appendU16(central_dir, 0u);    // disk number start
+			appendU16(central_dir, 0u);    // internal file attributes
+			appendU32(central_dir, 0u);    // external file attributes
+			appendU32(central_dir, offset);
+			central_dir.append(entry.name);
+		}
+
+		const uint32_t cd_offset = static_cast<uint32_t>(archive.size());
+		const uint32_t cd_size = static_cast<uint32_t>(central_dir.size());
+		const uint16_t count = static_cast<uint16_t>(entries.size());
+
+		archive.append(central_dir);
+
+		// End of central directory record
+		appendU32(archive, 0x06054B50u);
+		appendU16(archive, 0u);            // disk number
+		appendU16(archive, 0u);            // start disk
+		appendU16(archive, count);
+		appendU16(archive, count);
+		appendU32(archive, cd_size);
+		appendU32(archive, cd_offset);
+		appendU16(archive, 0u);            // comment length
+
+		return archive;
+	}
+
+	std::string xmlEscape(const std::string& input)
+	{
+		std::string out;
+		out.reserve(input.size());
+		for (char ch : input)
+		{
+			switch (ch)
+			{
+			case '&':  out.append("&amp;");  break;
+			case '<':  out.append("&lt;");   break;
+			case '>':  out.append("&gt;");   break;
+			case '"':  out.append("&quot;"); break;
+			case '\'': out.append("&apos;"); break;
+			default:   out.push_back(ch);    break;
+			}
+		}
+		return out;
+	}
+
+	std::string cellRef(unsigned int col, unsigned int row)
+	{
+		std::string col_str;
+		unsigned int c = col + 1;
+		while (c > 0)
+		{
+			--c;
+			col_str.insert(col_str.begin(), static_cast<char>('A' + (c % 26)));
+			c /= 26;
+		}
+		return col_str + std::to_string(row);
+	}
+
+	std::string formatFixed(double value, int precision = 3)
+	{
+		std::ostringstream oss;
+		oss.imbue(std::locale::classic());
+		oss << std::fixed << std::setprecision(precision) << value;
+		return oss.str();
+	}
+
+	void writeInlineStringCell(std::ostringstream& os, unsigned int col,
+		unsigned int row, const std::string& text)
+	{
+		os << "<c r=\"" << cellRef(col, row) << "\" t=\"inlineStr\"><is><t>"
+		   << xmlEscape(text) << "</t></is></c>";
+	}
+
+	void writeNumberCell(std::ostringstream& os, unsigned int col,
+		unsigned int row, const std::string& num_str)
+	{
+		os << "<c r=\"" << cellRef(col, row) << "\"><v>" << num_str << "</v></c>";
+	}
+
+	std::string buildSummarySheetXml(float driving_time,
+		unsigned int wall_collision_count,
+		unsigned int fall_rescue_count,
+		unsigned int booster_count,
+		double outside_time,
+		float total_score,
+		unsigned int nitro_count,
+		double drift_time)
+	{
+		std::ostringstream os;
+		os.imbue(std::locale::classic());
+		os << "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+		   << "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">"
+		   << "<dimension ref=\"A1:H2\"/>"
+		   << "<sheetViews><sheetView tabSelected=\"1\" workbookViewId=\"0\"/></sheetViews>"
+		   << "<sheetFormatPr defaultRowHeight=\"15\"/>"
+		   << "<sheetData>";
+
+		os << "<row r=\"1\">";
+		writeInlineStringCell(os, 0, 1, "driving time");
+		writeInlineStringCell(os, 1, 1, "wall collision");
+		writeInlineStringCell(os, 2, 1, "fall rescue");
+		writeInlineStringCell(os, 3, 1, "booster count");
+		writeInlineStringCell(os, 4, 1, "nitro count");
+		writeInlineStringCell(os, 5, 1, "drift time");
+		writeInlineStringCell(os, 6, 1, "outside time");
+		writeInlineStringCell(os, 7, 1, "total score");
+		os << "</row>";
+
+		os << "<row r=\"2\">";
+		writeNumberCell(os, 0, 2, formatFixed(driving_time, 3));
+		writeNumberCell(os, 1, 2, std::to_string(wall_collision_count));
+		writeNumberCell(os, 2, 2, std::to_string(fall_rescue_count));
+		writeNumberCell(os, 3, 2, std::to_string(booster_count));
+		writeNumberCell(os, 4, 2, std::to_string(nitro_count));
+		writeNumberCell(os, 5, 2, formatFixed(drift_time, 3));
+		writeNumberCell(os, 6, 2, formatFixed(outside_time, 3));
+		writeNumberCell(os, 7, 2, formatFixed(total_score, 3));
+		os << "</row>";
+
+		os << "</sheetData></worksheet>";
+		return os.str();
+	}
+
+	std::string buildInputLogSheetXml(
+		const std::vector<Evaluation::InputLogEvent>& events)
+	{
+		struct InputLogRow
+		{
+			std::string timestamp;
+			std::string drift_action;
+			std::string nitro_action;
+			std::string booster_action;
+		};
+
+		std::vector<InputLogRow> rows;
+		rows.reserve(events.size());
+		for (const Evaluation::InputLogEvent& ev : events)
+		{
+			const std::string ts = formatFixed(ev.time, 3);
+			const std::string action_name = ev.pressed ? "press" : "release";
+
+			if (!rows.empty() && rows.back().timestamp == ts)
+			{
+				if (ev.key == Evaluation::KEY_DRIFT && rows.back().drift_action.empty())
+				{
+					rows.back().drift_action = action_name;
+					continue;
+				}
+				if (ev.key == Evaluation::KEY_NITRO && rows.back().nitro_action.empty())
+				{
+					rows.back().nitro_action = action_name;
+					continue;
+				}
+				if (ev.key == Evaluation::KEY_BOOSTER && rows.back().booster_action.empty())
+				{
+					rows.back().booster_action = action_name;
+					continue;
+				}
+			}
+
+			InputLogRow row;
+			row.timestamp = ts;
+			if (ev.key == Evaluation::KEY_DRIFT)
+				row.drift_action = action_name;
+			else if (ev.key == Evaluation::KEY_NITRO)
+				row.nitro_action = action_name;
+			else if (ev.key == Evaluation::KEY_BOOSTER)
+				row.booster_action = action_name;
+			rows.push_back(row);
+		}
+
+		const unsigned int last_row = static_cast<unsigned int>(rows.size()) + 1u;
+		std::ostringstream os;
+		os.imbue(std::locale::classic());
+		os << "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+		   << "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">"
+		   << "<dimension ref=\"A1:D" << last_row << "\"/>"
+		   << "<sheetViews><sheetView workbookViewId=\"0\"/></sheetViews>"
+		   << "<sheetFormatPr defaultRowHeight=\"15\"/>"
+		   << "<sheetData>";
+
+		os << "<row r=\"1\">";
+		writeInlineStringCell(os, 0, 1, "timestamp");
+		writeInlineStringCell(os, 1, 1, "drift action");
+		writeInlineStringCell(os, 2, 1, "nitro action");
+		writeInlineStringCell(os, 3, 1, "booster action");
+		os << "</row>";
+
+		for (size_t i = 0; i < rows.size(); ++i)
+		{
+			const unsigned int row_num = static_cast<unsigned int>(i) + 2u;
+			const InputLogRow& r = rows[i];
+
+			os << "<row r=\"" << row_num << "\">";
+			writeNumberCell(os, 0, row_num, r.timestamp);
+			if (!r.drift_action.empty())
+				writeInlineStringCell(os, 1, row_num, r.drift_action);
+			if (!r.nitro_action.empty())
+				writeInlineStringCell(os, 2, row_num, r.nitro_action);
+			if (!r.booster_action.empty())
+				writeInlineStringCell(os, 3, row_num, r.booster_action);
+			os << "</row>";
+		}
+
+		os << "</sheetData></worksheet>";
+		return os.str();
+	}
+
+	std::string buildEvaluationXlsx(float driving_time,
+		unsigned int wall_collision_count,
+		unsigned int fall_rescue_count,
+		unsigned int booster_count,
+		double outside_time,
+		float total_score,
+		unsigned int nitro_count,
+		double drift_time,
+		const std::vector<Evaluation::InputLogEvent>& input_events,
+		const std::tm& local_time)
+	{
+		const std::string content_types =
+			"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+			"<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">"
+			"<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>"
+			"<Default Extension=\"xml\" ContentType=\"application/xml\"/>"
+			"<Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>"
+			"<Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>"
+			"<Override PartName=\"/xl/worksheets/sheet2.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>"
+			"<Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/>"
+			"</Types>";
+
+		const std::string root_rels =
+			"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+			"<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+			"<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/>"
+			"</Relationships>";
+
+		const std::string workbook =
+			"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+			"<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" "
+			"xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">"
+			"<sheets>"
+			"<sheet name=\"summary\" sheetId=\"1\" r:id=\"rId1\"/>"
+			"<sheet name=\"input_log\" sheetId=\"2\" r:id=\"rId2\"/>"
+			"</sheets>"
+			"</workbook>";
+
+		const std::string workbook_rels =
+			"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+			"<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+			"<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/>"
+			"<Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet2.xml\"/>"
+			"<Relationship Id=\"rId3\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/>"
+			"</Relationships>";
+
+		const std::string styles =
+			"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+			"<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">"
+			"<fonts count=\"1\"><font><sz val=\"11\"/><name val=\"Calibri\"/></font></fonts>"
+			"<fills count=\"2\"><fill><patternFill patternType=\"none\"/></fill><fill><patternFill patternType=\"gray125\"/></fill></fills>"
+			"<borders count=\"1\"><border><left/><right/><top/><bottom/><diagonal/></border></borders>"
+			"<cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs>"
+			"<cellXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/></cellXfs>"
+			"<cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/></cellStyles>"
+			"</styleSheet>";
+
+		const std::string sheet1 = buildSummarySheetXml(
+			driving_time, wall_collision_count, fall_rescue_count,
+			booster_count, outside_time, total_score, nitro_count, drift_time);
+		const std::string sheet2 = buildInputLogSheetXml(input_events);
+
+		const int dos_year = (local_time.tm_year + 1900 >= 1980)
+			? (local_time.tm_year + 1900 - 1980) : 0;
+		const uint16_t dos_time = static_cast<uint16_t>(
+			((local_time.tm_hour & 0x1F) << 11) |
+			((local_time.tm_min & 0x3F) << 5) |
+			((local_time.tm_sec / 2) & 0x1F));
+		const uint16_t dos_date = static_cast<uint16_t>(
+			((dos_year & 0x7F) << 9) |
+			(((local_time.tm_mon + 1) & 0x0F) << 5) |
+			(local_time.tm_mday & 0x1F));
+
+		const std::vector<ZipEntry> entries = {
+			{ "[Content_Types].xml", content_types },
+			{ "_rels/.rels", root_rels },
+			{ "xl/workbook.xml", workbook },
+			{ "xl/_rels/workbook.xml.rels", workbook_rels },
+			{ "xl/styles.xml", styles },
+			{ "xl/worksheets/sheet1.xml", sheet1 },
+			{ "xl/worksheets/sheet2.xml", sheet2 }
+		};
+		return buildZipArchive(entries, dos_time, dos_date);
+	}
+}
+
 void Evaluation::reset()
 {
 	//기존 스코어
@@ -42,9 +432,17 @@ void Evaluation::reset()
 	//savecsv용
 	m_wall_collision_count = 0;
 	m_fall_rescue_count = 0;
+	m_booster_count = 0;
+	m_nitro_count = 0;
 	m_outside_time = 0.0;
+	m_drift_time = 0.0;
 	m_wall_contact_time = -1.0;
 	m_csv_written = false;
+	m_key_pressed[0] = false;
+	m_key_pressed[1] = false;
+	m_prestart_key_held[0] = false;
+	m_prestart_key_held[1] = false;
+	m_input_events.clear();
 
 	clearRouteChunks();
 }
@@ -144,6 +542,96 @@ void Evaluation::onWallContact(double race_time)
 void Evaluation::onFallRescue()
 {
 	++m_fall_rescue_count;
+}
+
+void Evaluation::onBoosterUsed(double race_time)
+{
+	++m_booster_count;
+	m_input_events.push_back({ race_time, KEY_BOOSTER, true });
+}
+
+void Evaluation::onNitroCollected(unsigned int small_equivalent_count)
+{
+	m_nitro_count += small_equivalent_count;
+}
+
+void Evaluation::onDriftTick(double dt)
+{
+	if (dt > 0.0)
+	{
+		m_drift_time += dt;
+	}
+}
+
+void Evaluation::onKeyAction(const AbstractKart* kart, KeyType key, bool pressed)
+{
+	const int idx = static_cast<int>(key);
+	if (idx < 0 || idx >= 2 || !kart)
+	{
+		return;
+	}
+
+	World* world = World::getWorld();
+	if (!UserConfigParams::m_course_evaluation ||
+		!RaceManager::get()->isTimeTrialMode() ||
+		RaceManager::get()->isWatchingReplay() ||
+		!world ||
+		kart != getEvaluationKart() ||
+		kart->hasFinishedRace() ||
+		kart->isEliminated() ||
+		m_csv_written)
+	{
+		return;
+	}
+
+	if (!world->isActiveRacePhase())
+	{
+		if (world->getPhase() < WorldStatus::GO_PHASE)
+		{
+			m_prestart_key_held[idx] = pressed;
+		}
+		else if (!pressed && m_key_pressed[idx])
+		{
+			m_key_pressed[idx] = false;
+			m_input_events.push_back({ static_cast<double>(world->getTime()), key, false });
+		}
+		return;
+	}
+
+	m_prestart_key_held[idx] = false;
+	if (pressed && !m_key_pressed[idx])
+	{
+		m_key_pressed[idx] = true;
+		m_input_events.push_back({ static_cast<double>(world->getTime()), key, true });
+	}
+	else if (!pressed && m_key_pressed[idx])
+	{
+		m_key_pressed[idx] = false;
+		m_input_events.push_back({ static_cast<double>(world->getTime()), key, false });
+	}
+}
+
+void Evaluation::syncPrestartKeys(const AbstractKart* kart)
+{
+	if (!isRecordingKart(kart))
+	{
+		return;
+	}
+
+	World* world = World::getWorld();
+	const double race_time = static_cast<double>(world->getTime());
+	for (int idx = 0; idx < 2; ++idx)
+	{
+		if (m_prestart_key_held[idx])
+		{
+			m_prestart_key_held[idx] = false;
+			if (!m_key_pressed[idx])
+			{
+				m_key_pressed[idx] = true;
+				m_input_events.push_back({ race_time, static_cast<KeyType>(idx), true });
+			}
+		}
+	}
 }
 
 void Evaluation::loadWorldRecordCSV(const std::string& filename)
@@ -253,14 +741,20 @@ void Evaluation::update(const Vec3& Player, float elapsed_time)
 
 void Evaluation::recordcsv(float driving_time)
 {
-	/*
-    // Replay evaluation may update scores, but must not write result CSVs.
-    if (RaceManager::get()->isWatchingReplay() ||
-        !UserConfigParams::m_course_evaluation || m_csv_written)
-    {
-        return;
-    }
-	*/
+	if (m_csv_written)
+	{
+		return;
+	}
+
+	for (int idx = 0; idx < 2; ++idx)
+	{
+		if (m_key_pressed[idx])
+		{
+			m_key_pressed[idx] = false;
+			m_input_events.push_back({ static_cast<double>(driving_time), static_cast<KeyType>(idx), false });
+		}
+	}
+
 #if defined(ANDROID) || defined(__ANDROID__)
 	const char* platform = "android";
 	const std::string result_dir = file_manager->getUserConfigDir();
@@ -299,28 +793,29 @@ void Evaluation::recordcsv(float driving_time)
 	std::ostringstream filename;
 	filename.imbue(std::locale::classic());
 
-	filename << datetime << std::setfill('0') << std::setw(3) << milliseconds << "_" << track << "_" << platform << ".csv";
+	filename << datetime << std::setfill('0') << std::setw(3) << milliseconds << "_" << track << "_" << platform << ".xlsx";
 
 	const std::string path = result_dir + filename.str();
 
-	//const std::string path = file_manager->getUserConfigFile(filename.str());
+	const std::string content = buildEvaluationXlsx(
+		driving_time,
+		m_wall_collision_count,
+		m_fall_rescue_count,
+		m_booster_count,
+		m_outside_time,
+		m_current_score,
+		m_nitro_count,
+		m_drift_time,
+		m_input_events,
+		*local_time);
 
-	std::ostringstream csv;
-	csv.imbue(std::locale::classic());
-
-	csv << "driving time,wall collision," "fall rescue,outside time,total score\n";
-	//m_current_score -= m_fall_rescue_count * 5.0f + m_wall_collision_count * 2.0f;
-	csv << std::fixed << std::setprecision(3) << driving_time << "," << m_wall_collision_count << "," << m_fall_rescue_count << "," << m_outside_time << "," << m_current_score << "\n";
-
-	FILE* file = FileUtils::fopenU8Path(path, "w");
+	FILE* file = FileUtils::fopenU8Path(path, "wb");
 
 	if (!file)
 	{
 		Log::error("Evaluation", "Could not open '%s'.", path.c_str());
 		return;
 	}
-
-	const std::string content = csv.str();
 
 	const bool written = std::fwrite(content.data(), 1, content.size(), file) == content.size();
 
@@ -334,7 +829,7 @@ void Evaluation::recordcsv(float driving_time)
 
 	m_csv_written = true;
 
-	Log::info("Evaluation", "Saved result CSV: '%s'.", path.c_str());
+	Log::info("Evaluation", "Saved result XLSX: '%s'.", path.c_str());
 }
 
 void Evaluation::render()

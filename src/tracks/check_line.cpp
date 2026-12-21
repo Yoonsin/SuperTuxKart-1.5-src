@@ -87,7 +87,7 @@ CheckLine::CheckLine(const XMLNode &node,  unsigned int index)
 
     // How much a kart is allowed to be over the minimum height of a
     // quad and still considered to be able to cross it.
-    float over_min_height = 4.0f;
+    float over_min_height = 6.0f;
 
     m_check_plane[0].pointA = Vec3(m_left_point + (normal *
         under_min_height * -1.0f)).toIrrVector();

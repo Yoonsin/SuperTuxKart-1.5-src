@@ -571,13 +571,21 @@ void MainLoop::run()
             if (!GUIEngine::isNoGraphics())
             {
                 PROFILER_PUSH_CPU_MARKER("Update Graphics", 0, 255, 255);
+                if (FrameLoadLogger::isActive())   // [frame-load]
+                    FrameLoadLogger::begin(FrameLoadLogger::S_GRAPHICS);
                 if (World::getWorld())
                     World::getWorld()->updateGraphics(frame_duration);
+                if (FrameLoadLogger::isActive())   // [frame-load]
+                    FrameLoadLogger::end(FrameLoadLogger::S_GRAPHICS);
                 PROFILER_POP_CPU_MARKER();
 
                 // Render the previous frame, and also handle all user input.
                 PROFILER_PUSH_CPU_MARKER("IrrDriver update", 0x00, 0x00, 0x7F);
+                if (FrameLoadLogger::isActive())   // [frame-load]
+                    FrameLoadLogger::begin(FrameLoadLogger::S_RENDER);
                 irr_driver->update(frame_duration);
+                if (FrameLoadLogger::isActive())   // [frame-load]
+                    FrameLoadLogger::end(FrameLoadLogger::S_RENDER);
                 PROFILER_POP_CPU_MARKER();
 
                 PROFILER_PUSH_CPU_MARKER("InputManager update", 0x7F, 0x00, 0x00);

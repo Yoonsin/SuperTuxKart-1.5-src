@@ -19,6 +19,7 @@
 #include "states_screens/dialogs/ghost_replay_info_dialog.hpp"
 
 #include "config/player_manager.hpp"
+#include "config/user_config.hpp"
 #include "guiengine/CGUISpriteBank.hpp"
 #include "graphics/stk_tex_manager.hpp"
 #include "guiengine/widgets/bubble_widget.hpp"
@@ -29,6 +30,7 @@
 #include "guiengine/widgets/ribbon_widget.hpp"
 #include "karts/kart_properties.hpp"
 #include "karts/kart_properties_manager.hpp"
+#include "modes/linear_world.hpp"
 #include "race/race_manager.hpp"
 #include "replay/replay_play.hpp"
 #include "states_screens/ghost_replay_selection.hpp"
@@ -41,6 +43,12 @@
 using namespace GUIEngine;
 using namespace irr::core;
 
+namespace
+{
+    bool g_course_evaluation_checked = true;
+    bool g_quad_log_checked = true;
+}
+
 // -----------------------------------------------------------------------------
 GhostReplayInfoDialog::GhostReplayInfoDialog(unsigned int replay_id,
                      uint64_t compare_replay_uid, bool compare_ghost)
@@ -49,6 +57,8 @@ GhostReplayInfoDialog::GhostReplayInfoDialog(unsigned int replay_id,
     m_self_destroy         = false;
     m_record_race          = false;
     m_watch_only           = false;
+    m_course_evaluation    = g_course_evaluation_checked;
+    m_quad_log             = g_quad_log_checked;
 
     m_compare_ghost        = compare_ghost;
     m_compare_replay_uid   = compare_replay_uid;
@@ -108,6 +118,8 @@ GhostReplayInfoDialog::GhostReplayInfoDialog(unsigned int replay_id,
     m_record_widget = getWidget<CheckBoxWidget>("record-race");
     m_watch_widget = getWidget<CheckBoxWidget>("watch-only");
     m_compare_widget = getWidget<CheckBoxWidget>("compare-ghost");
+    m_course_evaluation_widget = getWidget<CheckBoxWidget>("course-evaluation");
+    m_quad_log_widget = getWidget<CheckBoxWidget>("quad-log");
 
     if (RaceManager::get()->getNumLocalPlayers() > 1)
     {
@@ -119,6 +131,27 @@ GhostReplayInfoDialog::GhostReplayInfoDialog(unsigned int replay_id,
     m_record_widget->setState(false);
     m_watch_widget->setState(m_compare_ghost);
     m_compare_widget->setState(m_compare_ghost);
+
+    const bool is_time_trial =
+        GhostReplaySelection::getInstance()->getActiveMode() ==
+        RaceManager::MINOR_MODE_TIME_TRIAL;
+    if (m_course_evaluation_widget)
+    {
+        m_course_evaluation_widget->setState(m_course_evaluation);
+        m_course_evaluation_widget->setVisible(is_time_trial);
+    }
+    LabelWidget* course_eval_label = getWidget<LabelWidget>("course-evaluation-text");
+    if (course_eval_label)
+        course_eval_label->setVisible(is_time_trial);
+
+    if (m_quad_log_widget)
+    {
+        m_quad_log_widget->setState(m_quad_log);
+        m_quad_log_widget->setVisible(is_time_trial);
+    }
+    LabelWidget* quad_log_label = getWidget<LabelWidget>("quad-log-text");
+    if (quad_log_label)
+        quad_log_label->setVisible(is_time_trial);
 
     if (m_compare_ghost)
     {
@@ -243,7 +276,16 @@ GUIEngine::EventPropagation
         if(selection == "start")
         {
             // Make sure to enable the correct race mode
-            RaceManager::get()->setMinorMode(GhostReplaySelection::getInstance()->getActiveMode());
+            const RaceManager::MinorRaceModeType active_mode =
+                GhostReplaySelection::getInstance()->getActiveMode();
+            RaceManager::get()->setMinorMode(active_mode);
+            if (active_mode == RaceManager::MINOR_MODE_TIME_TRIAL)
+            {
+                g_course_evaluation_checked = m_course_evaluation;
+                g_quad_log_checked = m_quad_log;
+                UserConfigParams::m_course_evaluation = m_course_evaluation;
+                LinearWorld::setQuadLogEnabled(m_quad_log);
+            }
 
             bool reverse = m_rd.m_reverse;
             std::string track_name = m_rd.m_track_name;
@@ -359,6 +401,14 @@ GUIEngine::EventPropagation
 
         m_replay_id = ReplayPlay::get()->getReplayIdByUID(m_rd.m_replay_uid);
         updateReplayDisplayedInfo();
+    }
+    else if (event_source == "course-evaluation" && m_course_evaluation_widget)
+    {
+        m_course_evaluation = m_course_evaluation_widget->getState();
+    }
+    else if (event_source == "quad-log" && m_quad_log_widget)
+    {
+        m_quad_log = m_quad_log_widget->getState();
     }
 
     return GUIEngine::EVENT_LET;

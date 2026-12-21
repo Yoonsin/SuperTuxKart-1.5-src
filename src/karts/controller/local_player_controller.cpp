@@ -27,6 +27,7 @@
 #include "config/player_manager.hpp"
 #include "config/stk_config.hpp"
 #include "config/user_config.hpp"
+#include "evaluation/evaluation.hpp"
 #include "graphics/camera/camera.hpp"
 #include "graphics/camera/camera_normal.hpp"
 #include "graphics/irr_driver.hpp"
@@ -226,6 +227,14 @@ bool LocalPlayerController::action(PlayerAction action, int value,
             assert(ge);
             ge->sendStartupBoost((uint8_t)m_kart->getWorldKartId());
         }
+    }
+
+    if (!dry_run && (action == PA_DRIFT || action == PA_NITRO))
+    {
+        Evaluation::get()->onKeyAction(
+            m_kart,
+            action == PA_DRIFT ? Evaluation::KEY_DRIFT : Evaluation::KEY_NITRO,
+            value != 0);
     }
 
     // If this event does not change the control state (e.g.

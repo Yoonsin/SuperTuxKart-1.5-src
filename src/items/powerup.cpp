@@ -22,6 +22,7 @@
 #include "audio/sfx_manager.hpp"
 #include "config/player_manager.hpp"
 #include "config/stk_config.hpp"
+#include "evaluation/evaluation.hpp"
 #include "items/attachment.hpp"
 #include "items/item_manager.hpp"
 #include "items/projectile_manager.hpp"
@@ -288,6 +289,11 @@ void Powerup::use()
     {
     case PowerupManager::POWERUP_ZIPPER:
         m_kart->handleZipper(NULL, true);
+        if (!RewindManager::get()->isRewinding() &&
+            Evaluation::get()->isRecordingKart(m_kart))
+        {
+            Evaluation::get()->onBoosterUsed(static_cast<double>(world->getTime()));
+        }
         break ;
     case PowerupManager::POWERUP_SWITCH:
         {
